@@ -1,6 +1,6 @@
 # The models folder
 
-Xenithium serves a checkpoint from a **folder**, not a single file. The engine reads the model's files
+Blueshift serves a checkpoint from a **folder**, not a single file. The engine reads the model's files
 straight out of the directory you point it at — there is no model registry, no import step and nothing to
 install. This page describes what that folder must contain, where to keep it, and how to get a model into it.
 
@@ -12,7 +12,7 @@ per-model settings file). The path is taken as written: your shell expands a `~`
 nothing. Example:
 
 ```
-./build/xenithium-server --model ~/models/flint-int4 ...
+./build/blueshift-server --model ~/models/flint-int4 ...
 ```
 
 By convention people keep their checkpoints under `~/models/`, one folder per checkpoint (and one folder per
@@ -75,11 +75,13 @@ with, not the engine's name for the family, so several differ from the architect
 | `qwen35` (Qwen3.8-27B) | `qwen3_5` |
 | `llama` (Nanbeige4.3-33B) | `llama` |
 | `flint` (Recursive Flint) | `flint` |
+| `glm53` (GLM-5.3-Flash) | `glm53` (written by `blueshift-bake gguf-pack`) |
+| `deepseek41` (DeepSeek-V4.1-Flash) | `deepseek41` (written by `blueshift-bake gguf-pack-ds41`) |
 | `nemochonk` (Mistral 5 NemoChonk Nano) | none: recognised by its `params.json` |
 
 A `model_type` no module serves is refused at load with the value it read:
 `<dir>: no architecture module serves model_type '<value>'`. [Supported
-models](../README.md#supported-models) names the architecture of every checkpoint Xenithium is tested with, and the
+models](../README.md#supported-models) names the architecture of every checkpoint Blueshift is tested with, and the
 table under [Getting a model](#getting-a-model) the folder name each one's preset expects.
 
 ## Getting a model
@@ -131,8 +133,40 @@ models](../README.md#supported-models) table use, so a download under that name 
 A drafter (a `DFlash 2` or `DSpine` block drafter, or the checkpoint's own MTP layer) is a separate checkpoint
 folder of its own, named by `XEN_DRAFTER_MODEL` — download it the same way and give the server both folders.
 
+### GLM-5.3-Flash and DeepSeek-V4.1-Flash (GGUF)
+
+> **Not tested since the upstream merge of December 23, 2026.** That merge (the original engine up to `9ffd2773`) changed how
+> card memory is reserved and how long one part of a prompt can be. Nobody has run these two models on cards with
+> it. Until a test passes, treat both as untested.
+
+These two run from the GGUF files that llama.cpp uses (IQ2_XXS and similar IQ quants), not from a safetensors
+checkpoint: their routed experts are far larger than two cards' VRAM. `blueshift-bake` writes a model folder from the
+GGUF files once. The folder holds `config.json`, the tokenizer, the chat template, the non-expert weights as BF16
+safetensors and `native/XIQ.json`, which points at each routed expert inside the GGUF shards (the experts are not
+copied, so keep the GGUF files where they are):
+
+```
+blueshift-bake gguf-pack      --gguf <folder of the GLM-5.3-Flash GGUF shards> --out ~/models/glm53
+blueshift-bake gguf-pack-ds41 --gguf <DeepSeek-V4.1-Flash shard 00001-of-N.gguf> --out ~/models/deepseek41
+```
+
+`--dry-run` prints the plan (tensors, bytes to read and to write) first. At load the server copies the most-used
+experts to the cards until the free VRAM less `--reserve` is full; every other expert is computed on the CPU from the
+page cache, so the host needs RAM for most of the GGUF (about 60 GiB of MemAvailable for DeepSeek-V4.1-Flash
+IQ2_XXS). `--hot-rank FILE` places the hot set from an expert ranking (`.xrc`; these archs read one but do not
+record it). Both archs run on two cards with one slot:
+
+```
+blueshift-server --model ~/models/glm53 --slots 1 --context 8192 --moe-cpu auto --reserve 3.5
+```
+
+Their switches are in server-env.md: [glm53](server-env.md#glm-53-flash-arch-glm53) and
+[deepseek41](server-env.md#deepseek-v41-flash-arch-deepseek41).
+
 ## Per-model settings
 
 A checkpoint's own settings (slots, context, drafter, KV cache, …) live in a `<id>.env` file beside it — the
 shipped presets in `models/presets/`, your own in `models/`. How the settings files are chosen and edited is in
 [server.env](server-env.md), "Per-model settings files".
+
+<!-- Changed by khr0za. -->
