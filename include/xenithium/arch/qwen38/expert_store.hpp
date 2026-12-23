@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen38 routed experts on the cards: EP placement + the streaming loader.
 //
 // Expert parallel: card r owns experts [r * E / C, (r + 1) * E / C) of every layer. Of those,
@@ -39,7 +40,7 @@ struct ExpertStoreOptions {
   int read_ahead = 2;          // layers the reader runs ahead of the packing (when load() starts it)
   bool hash = false;           // keep a 64-bit hash of every packed blob (for verify())
   const std::vector<double> *rank = nullptr;  // routing counts [layer][expert]; null = even split
-  // Prepacked TP blobs (xenithium-bake): <dir>/experts-LNN.tp2, per layer card 0's
+  // Prepacked TP blobs (blueshift-bake): <dir>/experts-LNN.tp2, per layer card 0's
   // [experts][tp stride] then card 1's, read as they are instead of read + packed from the GPTQ
   // tensors. Two cards' equal halves only (prepacked_experts_fit: load() refuses other spans); empty = pack at load.
   std::string native_dir;
@@ -65,6 +66,8 @@ class ExpertStore {
   // Under its tp every card holds its span of every expert (kernels::moe_tp_layout of shape.spans), hot or cold together.
   // FP8 experts (Config::fp8_experts): each card's blob packed straight from the checkpoint's per-expert tensors
   // (pack_expert_fp8, kernels::fp8_expert_layout); TP only, no prepacked native blobs.
+  // int8 experts (Config::int8_experts): the same from pack_expert_i8 / kernels::i8_expert_layout; TP only; on two
+  // cards' equal halves also from prepacked native blobs (experts-LNN.w8r1.tp2).
   ExpertStore(Fabric &fabric, const Config &cfg, const kernels::MoeShape &shape);
   ExpertStore(const ExpertStore &) = delete;
   ExpertStore &operator=(const ExpertStore &) = delete;
@@ -128,9 +131,9 @@ class ExpertStore {
   ExpertLayout lay_;
   bool tp_ = false;
   util::CardSpans spans_;                          // tp: every card's span of the expert columns (the shape's)
-  bool fp8_ = false;                               // Config::fp8_experts
+  bool fp8_ = false, i8_ = false;                  // Config::fp8_experts / int8_experts
   std::vector<kernels::MoeBlobLayout> tp_lay_;     // tp, int4 experts: [card] the blob layout of its span
-  std::vector<kernels::Fp8ExpertLayout> fp8_lay_;  // tp, FP8 experts: [card] the same
+  std::vector<kernels::Fp8ExpertLayout> fp8_lay_;  // tp, FP8 / int8 experts: [card] the same (i8: kernels::i8_expert_layout, the same sections)
   std::vector<size_t> stride_;                     // [card] bytes per blob (expert_card_strides)
   int cards_ = 0, layers_ = 0, experts_ = 0, per_card_ = 0;
   std::vector<int> hot_;                 // [card][layer] hot count

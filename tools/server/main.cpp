@@ -1,6 +1,7 @@
-// xenithium-server: the OpenAI-compatible HTTP server over the serving engine.
-// xenithium-server --model DIR [options] (options: tools/server/options.cpp, docs/server-env.md; --help)
-// xenithium-server --stub --model DIR... GPU-less: a scripted engine behind the real server
+// Changed by khr0za.
+// blueshift-server: the OpenAI-compatible HTTP server over the serving engine.
+// blueshift-server --model DIR [options] (options: tools/server/options.cpp, docs/server-env.md; --help)
+// blueshift-server --stub --model DIR... GPU-less: a scripted engine behind the real server
 // Arch-agnostic: the checkpoint's config.json picks the arch (model:open_arch), the arch picks its chat format
 // (text:open_chat_format) and its serving backend (serve:open_backend: loads the model, owns it, warms it up). The
 // model dir supplies the weights, tokenizer.json, the chat template and generation_config.json (sampling defaults and
@@ -15,18 +16,23 @@
 #include <csignal>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <exception>
+#include <filesystem>
 #include <fstream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <thread>
 #include <vector>
 
 #include "options.hpp"
+#include "xenithium/arch/inkling2/arch.hpp"
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/core/stub_engine.hpp"
 #include "xenithium/memory/plan.hpp"
@@ -34,13 +40,18 @@
 #include "xenithium/model/config.hpp"
 #include "xenithium/model/weights_id.hpp"
 #include "xenithium/serve/backend.hpp"
+#include "xenithium/serve/stop.hpp"
 #include "xenithium/server/server.hpp"
+#include "xenithium/settings/check.hpp"
+#include "xenithium/settings/render.hpp"
+#include "xenithium/settings/setting.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/tokenizer.hpp"
 #include "xenithium/util/cards.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/host_mem.hpp"
 #include "xenithium/util/json.hpp"
+#include "xenithium/util/sha256.hpp"
 #include "xenithium/util/tls.hpp"
 
 namespace core = xenithium::core;
@@ -58,7 +69,8 @@ const char *build_rev();  // `git describe --always --dirty` at build time (cmak
 
 namespace {
 
-xenithium::server::Server *g_server = nullptr;
+std::atomic<xenithium::server::Server *> g_server{nullptr};
+volatile std::sig_atomic_t g_stop_signal = 0;
 
 // The oneAPI compiler this server was built with ("2025.3.0" from __INTEL_LLVM_COMPILER = 20250300), else the
 // compiler's own version string.
@@ -76,8 +88,22 @@ std::string oneapi_version() {
 // later (XEN_EMU_CARD), which are not part of how it was started.
 std::vector<std::string> g_start_env;
 
-void on_signal(int) {
-  if (g_server) g_server->stop();
+// SIGTERM / SIGINT: a clean stop (stop_cleanly). The handler is set before the load, so a stop during the load waits for
+// the load to end: the default action killed the process with copies in flight. A second signal exits at once, without
+// that wait.
+void on_signal(int sig) {
+  if (g_stop_signal != 0) {
+    const char msg[] = "\nserver: a second stop signal: exiting now, before the cards are idle (the kernel can log a GPU fault)\n";
+    (void)!write(STDERR_FILENO, msg, sizeof msg - 1);
+    std::_Exit(128 + sig);
+  }
+  g_stop_signal = sig;
+  if (xenithium::server::Server *s = g_server.load()) s->stop();
+}
+
+void install_stop_handlers() {
+  std::signal(SIGINT, on_signal);
+  std::signal(SIGTERM, on_signal);
 }
 
 // A crash (segfault, abort, bus error, illegal instruction, FP trap) says so in the log with a backtrace before the
@@ -169,15 +195,74 @@ std::vector<int32_t> eos_ids(const std::string &dir, const text::Tokenizer &tok)
   return out;
 }
 
+// What stands for a model, drafter or adapter folder in the KV store's layout: its weights id with the size and time of
+// each safetensors file, else (no config.json or no safetensors: an adapter, a pack) those of all its files. The times are
+// in because the weights id reads no tensor: a retrained copy of a checkpoint can have the same headers and sizes. A
+// value that names no folder or file ("self") stands for itself.
+std::string content_id(const std::string &path, const std::optional<std::string> &weights) {
+  namespace fs = std::filesystem;
+  std::error_code ec;
+  std::vector<fs::path> files, tensors;
+  if (fs::is_regular_file(path, ec)) files.push_back(path);
+  else
+    for (const fs::directory_entry &e : fs::directory_iterator(path, ec)) {
+      if (!e.is_regular_file(ec)) continue;
+      files.push_back(e.path());
+      if (e.path().extension() == ".safetensors") tensors.push_back(e.path());
+    }
+  if (files.empty()) return path;
+  if (weights && !tensors.empty()) files = std::move(tensors);
+  if (const fs::path x = fs::path(path) / "native/XIQ.json"; fs::is_regular_file(x, ec)) files.push_back(x);  // the experts of a GGUF pack
+  std::sort(files.begin(), files.end());
+  std::string text = weights.value_or("") + "\n";
+  for (const fs::path &f : files)
+    text += f.filename().string() + " " + std::to_string(fs::file_size(f, ec)) + " " + std::to_string(fs::last_write_time(f, ec).time_since_epoch().count()) + "\n";
+  return xenithium::util::sha256_hex(text);
+}
+
+// The KV store's part of the engine's configuration. `weights`: the model's weights id; without one nothing says which
+// model a stored cache belongs to, so there is no store.
+void configure_store(core::BatchConfig &bc, const serve::Options &o, const std::optional<std::string> &weights) {
+  bc.kv_admit_full_speed = o.kv_admit == "full-speed";
+  if (o.kv_store_dir.empty() || o.prefix_cache == 0) return;
+  if (!weights) {
+    std::fprintf(stderr, "server: KV store off: the model folder has no weights id\n");
+    return;
+  }
+  bc.kv_store_dir = o.kv_store_dir;
+  bc.kv_store_disk_gib = o.kv_store_disk_gib;
+  bc.kv_store_ram_gib = o.kv_store_ram_gib;
+  bc.kv_store_days = o.kv_store_days;
+  bc.kv_store_layout = settings::store_layout(settings::values_of(o), [&](const std::string &path) {
+    std::string err;
+    return content_id(path, path == o.model_dir ? weights : xenithium::model::weights_id(path, err));
+  });
+}
+
 core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &info, const std::vector<int32_t> &eos, const core::AdmissionConfig &adm,
-                               double arch_part_ms) {
+                               double arch_part_ms, const std::optional<std::string> &weights) {
   core::BatchConfig bc;
   bc.model = info;
   bc.eos_ids = eos;
   bc.admission = adm;
   bc.log_interval_s = o.log_interval_s;
   bc.prefill_stall_ms = o.prefill_stall_ms;
-  bc.prefill_part_ms = o.prefill_part_ms >= 0 ? o.prefill_part_ms : arch_part_ms;
+  bc.itl_guard = o.prefill_stall_ms > 0;
+  // Auto prefill_part_ms (< 0): follow the arch's latency slice when stall budgeting is on, or 0 (whole chunks) when
+  // the caller disabled stall budgeting (--prefill-stall-ms 0) for batch throughput.
+  bc.prefill_part_ms = o.prefill_part_ms >= 0 ? o.prefill_part_ms : (o.prefill_stall_ms <= 0 ? 0.0 : arch_part_ms);
+  bc.prefill_cohort = xenithium::util::env_unless_zero("XEN_PREFILL_COHORT");
+  {
+    const std::string coalesce_ms(xenithium::util::env_text("XEN_PF_COALESCE_MS").value_or(""));
+    const std::string coalesce_min(xenithium::util::env_text("XEN_PF_COALESCE_MIN").value_or(""));
+    core::pf_coalesce_parse(
+        [&](const char *n) -> const char * {
+          if (std::strcmp(n, "XEN_PF_COALESCE_MS") == 0) return coalesce_ms.empty() ? nullptr : coalesce_ms.c_str();
+          if (std::strcmp(n, "XEN_PF_COALESCE_MIN") == 0) return coalesce_min.empty() ? nullptr : coalesce_min.c_str();
+          return nullptr;
+        },
+        bc.pf_coalesce_ms, bc.pf_coalesce_min);
+  }
   bc.prefill_merge = o.prefill_merge;  // (a model whose calls take one sequence runs as with 1)
   bc.sample_threads = std::max(1, o.sample_threads);
   bc.prefix_cache = o.prefix_cache != 0;  // (a model without snapshots runs without it)
@@ -189,11 +274,39 @@ core::BatchConfig batch_config(const serve::Options &o, const core::ModelInfo &i
   bc.lend_park_s = o.kv_lend_park_s;  // KV lending vs the prefix cache (qwen38; other archs report no lent pages)
   bc.lend_pressure = o.kv_lend_pressure;
   bc.lend_grace_s = o.kv_lend_grace_s;
+  configure_store(bc, o, weights);
   bc.adaptive_depth = o.adaptive_depth != 0;
+  bc.depth_reset_on_new_req = xenithium::util::env_unless_zero("XEN_DEPTH_RESET");
+  auto parse_env_int = [](const char *name, const std::optional<std::string_view> &v, int lo, int &out) {
+    if (!v || v->empty()) return;
+    int parsed = 0;
+    if (!settings::parse_value(*v, parsed) || parsed < lo)
+      throw std::invalid_argument(std::string(name) + "=" + std::string(*v) + ": integer >= " + std::to_string(lo));
+    out = parsed;
+  };
+  auto parse_env_real = [](const char *name, const std::optional<std::string_view> &v, double lo, double hi, bool hi_open, double &out) {
+    if (!v || v->empty()) return;
+    double parsed = 0.0;
+    if (!settings::parse_value(*v, parsed) || parsed < lo || (hi_open ? parsed >= hi : parsed > hi))
+      throw std::invalid_argument(std::string(name) + "=" + std::string(*v) + ": finite number in [" + std::to_string(lo) + ", " + std::to_string(hi) +
+                                  (hi_open ? ")" : "]"));
+    out = parsed;
+  };
+  parse_env_int("XEN_DEPTH_HOLD", xenithium::util::env_text("XEN_DEPTH_HOLD"), 1, bc.depth_hold);
+  parse_env_real("XEN_DEPTH_MARGIN", xenithium::util::env_text("XEN_DEPTH_MARGIN"), 0.0, 1.0, false, bc.depth_margin);
+  parse_env_int("XEN_DEPTH_EXPLORE", xenithium::util::env_text("XEN_DEPTH_EXPLORE"), 0, bc.depth_explore);
+  if (const auto v = xenithium::util::env_text("XEN_BATCH_DEPTHS"); v && !v->empty())
+    bc.batch_depth_cap = core::batch_depths_parse(std::string(*v).c_str());
+  {
+    double conf_cut = bc.draft_conf_cut;
+    parse_env_real("XEN_DRAFT_CONF_CUT", xenithium::util::env_text("XEN_DRAFT_CONF_CUT"), 0.0, 1.0, true, conf_cut);
+    bc.draft_conf_cut = static_cast<float>(conf_cut);
+  }
   bc.unequal_segments = o.unequal_segments != 0;
   bc.lookup = o.lookup;
   bc.lookup_deep = o.lookup_deep != 0;
   bc.conf_rows = o.conf_rows != 0;
+  bc.conf_logit_bins = bc.conf_rows && xenithium::util::env_unless_zero("XEN_CONF_LOGIT_BINS");
   return bc;
 }
 
@@ -204,15 +317,21 @@ std::optional<bool> thinking_default(const std::string &setting) {
   return setting == "on";
 }
 
-// What the console's endpoints report and check: the model's identity (its files' weights id: none behind --stub, whose
-// engine serves no weights), how the server was configured, and who may call the admin endpoints.
-void console_report(xenithium::server::Config &cfg, const serve::Options &o, const xenithium::server_cli::Provenance &provenance, std::string_view arch_id) {
+// The model folder's weights id: none behind --stub, whose engine serves no weights.
+std::optional<std::string> model_weights_id(const serve::Options &o) {
+  if (o.stub) return std::nullopt;
+  std::string err;
+  std::optional<std::string> id = xenithium::model::weights_id(o.model_dir, err);
+  if (!id) std::fprintf(stderr, "server: warning: no weights id (%s); GET /v1/models reports null\n", err.c_str());
+  return id;
+}
+
+// What the console's endpoints report and check: the model's identity, how the server was configured, and who may call
+// the admin endpoints.
+void console_report(xenithium::server::Config &cfg, const serve::Options &o, const xenithium::server_cli::Provenance &provenance, std::string_view arch_id,
+                    const std::optional<std::string> &weights) {
   cfg.arch = arch_id;
-  if (!o.stub) {
-    std::string err;
-    cfg.weights_id = xenithium::model::weights_id(o.model_dir, err);
-    if (!cfg.weights_id) std::fprintf(stderr, "server: warning: no weights id (%s); GET /v1/models reports null\n", err.c_str());
-  }
+  cfg.weights_id = weights;
   cfg.settings = xenithium::server_cli::setting_reports(o, provenance);
   cfg.settings_file = provenance.settings_file;
   cfg.preset = o.preset_name;
@@ -242,6 +361,37 @@ void plan_report(xenithium::server::Config &cfg, const memory::Plan &plan) {
   cfg.plan = memory::by_card_json(plan);
   if (plan.demand.decode_step_bytes)
     cfg.decode_floor = srv::decode_floor_of(*plan.demand.decode_step_bytes, xenithium::util::plan_card().floor_gbs, srv::BandwidthSource::spec);
+}
+
+double ms_since(std::chrono::steady_clock::time_point t0) {
+  return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+}
+
+// The rest of a stop, once the engine stopped (its step ended, its open requests dropped) at t0 or before: every queue
+// on every card becomes idle, then the model frees its memory and the cards' contexts close. An exit with work on a card
+// made the xe driver log a copy-engine page fault and reset the engine ("Fault response: Unsuccessful", "Engine reset:
+// engine_class=bcs"). A wait of more than kStopLimitS (a hung card) exits without the free, as a kill would.
+constexpr int kStopLimitS = 30;
+
+void stop_cleanly(std::unique_ptr<core::Engine> &engine, std::unique_ptr<serve::Backend> &backend, std::chrono::steady_clock::time_point t0) {
+  const double engine_ms = ms_since(t0);
+  std::string why;
+  switch (serve::wait_idle([&] { if (backend) backend->drain(); }, std::chrono::seconds(kStopLimitS), &why)) {
+    case serve::StopWait::idle:
+      break;
+    case serve::StopWait::late:
+      std::fprintf(stderr, "server: stop: the cards were not idle after %d s: exiting without freeing (the kernel can log a GPU fault)\n", kStopLimitS);
+      std::_Exit(1);
+    case serve::StopWait::failed:  // work may be left on a card: the free is what a clean stop must not do then
+      std::fprintf(stderr, "server: stop: a card's queue wait failed: %s: exiting without freeing (the kernel can log a GPU fault)\n", why.c_str());
+      std::_Exit(1);
+  }
+  const double idle_ms = ms_since(t0);
+  serve::set_error_drain({});
+  engine.reset();
+  backend.reset();
+  std::fprintf(stderr, "server: stopped cleanly: engine stopped in %.0f ms, cards idle in %.0f ms, memory freed in %.0f ms\n", engine_ms, idle_ms - engine_ms,
+               ms_since(t0) - idle_ms);
 }
 
 }  // namespace
@@ -279,6 +429,12 @@ int server_main(int argc, char **argv) {
 
   text::Tokenizer tok;
   std::string err;
+  // An inkling2 folder names a .basalt pack: its tokenizer and chat template are sections of the pack, written into the
+  // folder when they are not there. Any other folder: nothing happens.
+  if (!xenithium::arch::inkling2::ensure_tokenizer_files(o.model_dir, err)) {
+    std::fprintf(stderr, "tokenizer: %s\n", err.c_str());
+    return 1;
+  }
   if (!tok.load(o.model_dir, err)) {
     std::fprintf(stderr, "tokenizer: %s\n", err.c_str());
     return 1;
@@ -318,12 +474,20 @@ int server_main(int argc, char **argv) {
                      ? " (generation_config.json)"
                      : " (launch settings over generation_config.json)");
   }
-  const auto eos = eos_ids(o.model_dir, tok);
+  auto eos = eos_ids(o.model_dir, tok);  // + the backend's stop ids (Backend::stop_ids), after its load
 
+  if (g_stop_signal != 0) {
+    std::fprintf(stderr, "server: signal %d before the load: not loading\n", static_cast<int>(g_stop_signal));
+    return 0;
+  }
   std::unique_ptr<serve::Backend> backend;  // owns the model the engine steps (declared first: destroyed last)
+  struct NoDrain {
+    ~NoDrain() { serve::set_error_drain({}); }  // before the backend goes
+  } no_drain;
   std::unique_ptr<core::Engine> engine;
   std::optional<memory::Plan> plan;  // what --plan prints for this start (none behind --stub: no weights to place)
   int64_t vocab = 0;
+  const std::optional<std::string> weights = model_weights_id(o);
   if (o.stub) {
     core::StubConfig sc;
     info.max_model_len = static_cast<int32_t>(o.context);
@@ -343,8 +507,11 @@ int server_main(int argc, char **argv) {
       std::fprintf(stderr, "%s\n", e.what());
       return 2;
     }
+    serve::set_error_drain([b = backend.get()] { b->drain(); });
     vocab = backend->vocab();
-    core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms());
+    for (const int32_t id : backend->stop_ids())
+      if (std::find(eos.begin(), eos.end(), id) == eos.end()) eos.push_back(id);
+    core::BatchConfig bc = batch_config(o, info, eos, adm, backend->prefill_part_ms(), weights);
     if (xenithium::server::MediaHook *mh = backend->media()) {  // Image ids -> the image token
       bc.media_token = mh->image_token();
       bc.media_token_of = [mh](int32_t id) { return mh->pad_token(id); };
@@ -377,7 +544,7 @@ int server_main(int argc, char **argv) {
   scfg.machine = xenithium::util::this_machine();
   if (backend) scfg.drafter = backend->drafter();
   if (o.report_launch) fill_launch(scfg, std::vector<std::string>(argv + 1, argv + argc), g_start_env);  // and how it was started (opt-in: it shows local paths)
-  console_report(scfg, o, provenance, arch->id());
+  console_report(scfg, o, provenance, arch->id(), weights);
   if (plan) plan_report(scfg, *plan);
   scfg.fetch.enabled = o.media_urls != 0;  // Http(s) media URLs
   scfg.fetch.allowed_domains = xenithium::util::split_domains(o.media_domains);
@@ -391,45 +558,50 @@ int server_main(int argc, char **argv) {
                    o.media_domains.empty() ? "any public host" : ("hosts " + o.media_domains).c_str());
     if (scfg.fetch.enabled && !https) std::fprintf(stderr, "server: %s\n", why.c_str());
   }
-  xenithium::server::Server server(scfg, *engine, tok, chat.get());
-  if (!server.listen(err)) {
-    std::fprintf(stderr, "server: %s\n", err.c_str());
-    return 1;
+  if (g_stop_signal != 0) {
+    std::fprintf(stderr, "server: signal %d during the load: stopping\n", static_cast<int>(g_stop_signal));
+    stop_cleanly(engine, backend, std::chrono::steady_clock::now());
+    return 0;
   }
-  g_server = &server;
-  MemWatch mem_watch;
-  std::signal(SIGINT, on_signal);
-  std::signal(SIGTERM, on_signal);
-  std::signal(SIGPIPE, SIG_IGN);
-  engine->start(server.sink());
-  std::fprintf(stderr, "server: %s on http://%s:%d (model %s, max_model_len %d)%s\n", o.stub ? "stub engine" : "serving", o.host.c_str(), server.port(),
-               o.served_name.c_str(), engine->model().max_model_len, chat ? "" : "; no chat format for this arch");
-  server.run();
-  g_server = nullptr;  // qwen38-27b: a second SIGINT during shutdown hit the destroyed server (segfault after "stopped")
-  engine->stop();
-  std::fprintf(stderr, "server: stopped\n");
+  std::chrono::steady_clock::time_point stop_t0;
+  {
+    xenithium::server::Server server(scfg, *engine, tok, chat.get());
+    if (!server.listen(err)) {
+      std::fprintf(stderr, "server: %s\n", err.c_str());
+      return 1;
+    }
+    g_server = &server;
+    if (g_stop_signal != 0) server.stop();  // the signal came before g_server was set
+    MemWatch mem_watch;
+    std::signal(SIGPIPE, SIG_IGN);
+    engine->start(server.sink());
+    std::fprintf(stderr, "server: %s on http://%s:%d (model %s, max_model_len %d)%s\n", o.stub ? "stub engine" : "serving", o.host.c_str(), server.port(),
+                 o.served_name.c_str(), engine->model().max_model_len, chat ? "" : "; no chat format for this arch");
+    server.run();
+    stop_t0 = std::chrono::steady_clock::now();
+    g_server = nullptr;  // qwen38-27b: a second SIGINT during shutdown hit the destroyed server (segfault after "stopped")
+    std::fprintf(stderr, "server: stopping (signal %d): no new requests; the open ones end at this step\n", static_cast<int>(g_stop_signal));
+    // Before the server goes: the engine's events go to it. The stop joins the step thread, so it has the same limit as
+    // the cards' wait: a card that hangs inside a step must not hold the stop for ever. After the last step it writes the
+    // KV store's RAM copies to disk, at most 20 s of the 30: 10 s are left for that step.
+    if (std::string why; serve::wait_idle([&] { engine->stop(); }, std::chrono::seconds(kStopLimitS), &why) != serve::StopWait::idle) {
+      std::fprintf(stderr, "server: stop: the engine's step did not end in %d s%s%s: exiting without freeing (the kernel can log a GPU fault)\n", kStopLimitS,
+                   why.empty() ? "" : ": ", why.c_str());
+      std::_Exit(1);
+    }
+  }
+  stop_cleanly(engine, backend, stop_t0);
   return 0;
 }
 
 // An exception that escapes (a bad option found while the model loads, e.g. a --prefill-a8-keep item or --lm-head int4
-// on a directory without lm_head.qweight) ends the server with its message and exit 1, without an abort's core dump. No
-// unwinding: catching it in main hung in the destructors of the half-built devices and threads.
+// on a directory without lm_head.qweight, or an engine error in a step) ends the server: serve::install_error_exit.
 int main(int argc, char **argv) {
   for (char **e = environ; e && *e; ++e)  // the settings bridge's guard is no setting of the launch
     if (const std::string_view kv = *e; kv.starts_with("XEN_") && !kv.starts_with(std::string(xenithium::server_cli::kSettingsApplied) + "="))
       g_start_env.emplace_back(*e);
   install_crash_handlers();
-  std::set_terminate([] {
-    if (const std::exception_ptr e = std::current_exception()) {
-      try {
-        std::rethrow_exception(e);
-      } catch (const std::exception &x) {
-        std::fprintf(stderr, "server: %s\n", x.what());
-      } catch (...) {
-        std::fprintf(stderr, "server: unknown exception\n");
-      }
-    }
-    std::_Exit(1);
-  });
+  install_stop_handlers();
+  serve::install_error_exit();
   return server_main(argc, argv);
 }

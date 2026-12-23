@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/arch/qwen38/head.hpp"
 
 #include <algorithm>
@@ -80,8 +81,8 @@ Head::Head(Fabric &fab, const load::DenseStore &dense, const Config &cfg, int bu
     if (rescore_) {
       lm4_.push_back(lm_mat(get(kHeadW4Key)));
       if (!lm4_.back().is_w4() || lm4_.back().n != vpc_ || lm4_.back().k != hc_.hidden) throw std::runtime_error("qwen38 head: unexpected int4 lm_head copy");
-      if (lm_.back().kind != kernels::DenseKind::i8 || kernels::dense_auto_ksplit(vpc_, hc_.hidden) != 1)
-        throw std::runtime_error("qwen38 head: the rescore needs int8 rows in one k item");
+      if ((lm_.back().kind != kernels::DenseKind::i8 && lm_.back().kind != kernels::DenseKind::bf16) || kernels::dense_auto_ksplit(vpc_, hc_.hidden) != 1)
+        throw std::runtime_error("qwen38 head: the rescore needs int8 or bf16 rows in one k item");
       if (16 * rescore_ > vpc_ / 16 / kernels::head_select_parts(vpc_)) throw std::runtime_error("qwen38 head: too many rescore tiles for the slice");
     }
 

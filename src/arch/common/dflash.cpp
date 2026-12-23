@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/arch/common/dflash.hpp"
 #include "xenithium/arch/common/drafter_archs.hpp"
 #include "xenithium/arch/common/dspine_head.hpp"
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -24,7 +26,9 @@
 #include "xenithium/kernels/residual/rmsnorm.hpp"
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/config.hpp"
+#include "xenithium/model/nvfp4.hpp"
 #include "xenithium/util/env.hpp"
+#include "xenithium/util/fused.hpp"
 
 namespace xenithium::arch {
 
@@ -142,8 +146,12 @@ DFlashConfig DFlashConfig::load(const std::string &dir, int max_block) {
   need(!c.target_layers.empty() && c.mask_id >= 0 && c.mask_id < c.vocab, "target_layer_ids / mask_token_id");
   need(c.window >= 2, "sliding_window");
   // GPTQ int4 Linears (dflash_dense_plan): the loader reads scale x (code - 8) per 128-k group, in order
-  if (const json::Value *q = t.get("quantization_config"); q && !q->is_null()) {
-    need(ModelConfig::str_or(*q, "quant_method", "") == "gptq", "quantization_config: quant_method gptq");
+  const json::Value *q = t.get("quantization_config");
+  if (q && !q->is_null() && ModelConfig::str_or(*q, "quant_method", "") == "modelopt") {  // NVFP4 Linears (load_nvfp4)
+    need(ModelConfig::str_or(*q, "quant_algo", "") == "W4A16_NVFP4" && ModelConfig::need_int(*q, "group_size") == model::kNvfp4Group,
+         "quantization_config: modelopt quant_algo W4A16_NVFP4, group_size 16");
+  } else if (q && !q->is_null()) {
+    need(ModelConfig::str_or(*q, "quant_method", "") == "gptq", "quantization_config: quant_method gptq or modelopt");
     need(ModelConfig::need_int(*q, "bits") == 4 && ModelConfig::need_int(*q, "group_size") == k::kW4Group, "quantization_config: bits 4, group_size 128");
     const json::Value *sym = q->get("sym"), *act = q->get("desc_act");
     need(sym && sym->is_bool() && sym->b, "quantization_config: sym true");
@@ -172,6 +180,20 @@ size_t bridge_bytes(int n, int kk, bool i8) { return k::dense_packed_elems(n, kk
 // DSpine's vocabulary tables on card 0 cover the draft head's candidates: the draft vocabulary's rows, else all.
 int64_t dspine_table_rows(int sub_k, int64_t vocab) { return sub_k > 0 ? sub_k + 128 : vocab; }
 
+// DFlashOptions::logit_mult / logit_cap against the target's config.json (a target without one is not compared)
+void check_target_cap(const std::string &target_dir, const DFlashOptions &opt) {
+  if (!std::filesystem::exists(target_dir + "/config.json")) return;
+  const auto mc = ModelConfig::load(target_dir);
+  auto num = [&](const char *key, double none) {
+    const json::Value *v = mc.text().get(key);
+    return static_cast<float>(v && v->is_number() ? v->num : none);
+  };
+  const float mult = num("output_multiplier", 1.0), cap = std::max(0.f, num("final_logit_softcapping", 0.0));
+  if (mult != opt.logit_mult || cap != opt.logit_cap)
+    throw std::invalid_argument("dflash: the target's logits have output_multiplier " + std::to_string(mult) + " and final_logit_softcapping " + std::to_string(cap) +
+                                ", DFlashOptions::logit_mult / logit_cap are " + std::to_string(opt.logit_mult) + " / " + std::to_string(opt.logit_cap));
+}
+
 }  // namespace
 
 DFlashVram DFlash::vram(const std::string &dir, const std::string &target_dir, const std::vector<int64_t> &target_eos, int cards, int64_t capacity,
@@ -180,7 +202,9 @@ DFlashVram DFlash::vram(const std::string &dir, const std::string &target_dir, c
   const model::Checkpoint ck = model::Checkpoint::open(dir);
   const bool ds = cfg.kind == DFlashConfig::Kind::dspine;
   DFlashVram v;
-  v.weights_bytes = static_cast<double>(load::dense_card_bytes(ck, dflash_dense_plan(ck, cfg, opt.dense_bytes), cards).front());
+  std::vector<DFlashNvfp4> nvfp4;
+  v.weights_bytes = static_cast<double>(load::dense_card_bytes(ck, dflash_dense_plan(ck, cfg, opt.dense_bytes, &nvfp4), cards).front());
+  v.weights_bytes += static_cast<double>(dflash_nvfp4_card_bytes(ck, nvfp4, cards, opt.dense_bytes));
   if (opt.vocab > 0) {
     const model::Checkpoint tck = model::Checkpoint::open(target_dir);
     const model::DenseSpec head = dflash_head_spec(tck, opt.vocab, dflash_specials_row(target_eos), opt.head_w4, opt.dense_bytes);
@@ -216,6 +240,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
     throw std::runtime_error("dflash: the drafter's hidden / vocabulary / target layers do not match the target");
   for (int l : cfg_.target_layers)
     if (l < 0 || l + 1 >= tcfg.layers) throw std::runtime_error("dflash: a target layer id past the target's layers - 1");
+  check_target_cap(target_dir, opt);
   const int H = cfg_.hidden, L = cfg_.layers, D = k::kDfDim;
   if ((cfg_.q_heads % C) || (cfg_.kv_heads % C) || (cfg_.inter % C) || (static_cast<int64_t>(cfg_.target_layers.size()) * H) % (C * 128))
     throw std::runtime_error("dflash: heads / intermediate / features must split over the cards");
@@ -228,7 +253,8 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
   ring_ = dflash_ring_rows(cfg_.window, step_rows);
   const model::Checkpoint ck = model::Checkpoint::open(dir);
   dense_ = std::make_unique<load::DenseStore>(fab);
-  dense_->load(ck, dflash_dense_plan(ck, cfg_, opt.dense_bytes), opt.threads);
+  std::vector<DFlashNvfp4> nvfp4;
+  dense_->load(ck, dflash_dense_plan(ck, cfg_, opt.dense_bytes, &nvfp4), opt.threads);
   if (opt.vocab > 0) {  // the draft vocabulary: ids [0, K) + 128 rows at the first eos rounded down to 64 (MtpOptions::vocab)
     if (opt.vocab % 32 || tcfg.eos.empty()) throw std::invalid_argument("dflash: draft vocabulary K a multiple of 32, and an eos id");
     if (opt.vocab % (16 * C)) throw std::invalid_argument("dflash: draft vocabulary K a multiple of 64 at four cards (16 rows per card)");
@@ -258,6 +284,7 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
   std::vector<std::pair<const model::TensorInfo *, const bf16 **>> books;
   cards_.resize(static_cast<size_t>(C));
   bytes_.assign(static_cast<size_t>(C), 0);
+  const std::vector<std::map<std::string, load::DeviceTensor>> converted = load_nvfp4(ck, nvfp4);
   if (opt.rows < 0 || opt.rows > kRows) throw std::invalid_argument("dflash: rows 0..kRows");
   rows_ = opt.rows > 0 ? opt.rows : kRows;
   const size_t R = static_cast<size_t>(rows_), NS = static_cast<size_t>(opt.slots);
@@ -266,7 +293,11 @@ DFlash::DFlash(Fabric &fab, const std::string &dir, const std::string &target_di
   for (int c = 0; c < C; ++c) {
     Card &cd = cards_[static_cast<size_t>(c)];
     auto &q = fab.compute(static_cast<size_t>(c));
-    auto at = [&](const std::string &n) -> const load::DeviceTensor & { return dense_->at(c, n); };
+    auto at = [&](const std::string &n) -> const load::DeviceTensor & {
+      const auto &m = converted[static_cast<size_t>(c)];
+      const auto it = m.find(n);
+      return it != m.end() ? it->second : dense_->at(c, n);
+    };
     auto vec = [&](const std::string &n) { return reinterpret_cast<const bf16 *>(at(n).ptr); };
     auto dev = [&](size_t b) {
       b = std::max<size_t>(b, 4096);
@@ -674,6 +705,45 @@ void DFlash::load_dspine(const std::string &dir, const std::string &target_dir) 
   fab_.release(stage);
 }
 
+std::vector<std::map<std::string, load::DeviceTensor>> DFlash::load_nvfp4(const model::Checkpoint &ck, const std::vector<DFlashNvfp4> &mats) {
+  const bool i8 = opt_.dense_bytes != 2;
+  std::vector<std::map<std::string, load::DeviceTensor>> out(cards_.size());
+  for (const DFlashNvfp4 &m : mats) {
+    const DFlashShape s = dflash_nvfp4_shape(ck, m, static_cast<int>(cards_.size()));
+    std::vector<std::vector<uint16_t>> slices = dflash_nvfp4_read(ck, m, static_cast<int>(cards_.size()), opt_.threads);
+    const size_t kk = static_cast<size_t>(s.k), tile_bytes = k::dense_packed_elems(s.n, s.k) * (i8 ? 1 : 2);
+    for (size_t c = 0; c < cards_.size(); ++c) {
+      const std::vector<uint16_t> &w = slices[c];
+      std::vector<uint8_t> tiles(tile_bytes);
+      std::vector<float> scale(i8 ? static_cast<size_t>(s.n) : 0);
+      if (i8) {
+        std::vector<int8_t> codes(w.size());
+        dflash_rows_parallel(s.n, opt_.threads, [&](int r0, int r1) {
+          k::quantize_i8_rows(w.data() + r0 * kk, r1 - r0, s.k, codes.data() + r0 * kk, scale.data() + r0);
+          k::pack_dense_i8_rows(codes.data(), s.n, s.k, r0, r1, reinterpret_cast<int8_t *>(tiles.data()));
+        });
+      } else {
+        dflash_rows_parallel(s.n, opt_.threads, [&](int r0, int r1) { k::pack_dense_bf16_rows(w.data(), s.n, s.k, r0, r1, reinterpret_cast<uint16_t *>(tiles.data())); });
+      }
+      auto put = [&](const void *src, size_t bytes) {
+        void *p = fab_.alloc(c, bytes);
+        cards_[c].mem.push_back(p);
+        bytes_[c] += bytes;
+        fab_.compute(c).memcpy(p, src, bytes).wait();
+        return p;
+      };
+      load::DeviceTensor t;
+      t.store = i8 ? model::DenseSpec::Store::i8 : model::DenseSpec::Store::bf16;
+      t.ptr = static_cast<const uint8_t *>(put(tiles.data(), tile_bytes));
+      if (i8) t.scale = static_cast<const float *>(put(scale.data(), scale.size() * 4));
+      t.rows = s.n, t.cols = s.k;
+      t.bytes = tile_bytes + scale.size() * 4;
+      out[c].emplace(m.key, t);
+    }
+  }
+  return out;
+}
+
 DFlash::~DFlash() {
   for (size_t c = 0; c < fab_.size(); ++c) fab_.compute(c).wait();
   graphs_.clear();
@@ -786,8 +856,10 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
   const k::DfRope rope{nullptr, nullptr, static_cast<int>(cap_)};
   // gate | up + swiglu: the dense GEMM and the swiglu launch, or (int4 matrices) the W4 GEMM with swiglu in its epilogue
   auto gate_up = [&](sycl::queue &q, int rows, const bf16 *x, const Layer &ly, Card &cd) {
-    if (ly.gate_up.is_w4()) {
-      k::w4a16_gemm_rows_swiglu(q, rows, x, ly.gate_up.w4.w, ly.gate_up.w4.scales, cd.silu, cd.h, ipc_, H);
+    if (ly.gate_up.is_w4()) {  // its kernel takes 32 rows: a wider pass (64-row steps) in calls of 32
+      for (int r0 = 0; r0 < rows; r0 += k::kStepRows32)
+        k::w4a16_gemm_rows_swiglu(q, std::min(rows - r0, k::kStepRows32), x + static_cast<size_t>(r0) * H, ly.gate_up.w4.w, ly.gate_up.w4.scales, cd.silu,
+                                  cd.h + static_cast<size_t>(r0) * ipc_, ipc_, H);
       return;
     }
     k::dense_gemm(q, rows, x, ly.gate_up.d, cd.gu);
@@ -888,6 +960,7 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
     // until its queue drains, and card 0's merge waits on card 1's list (a 1 s mailbox timeout per pass)
     Card &cd = cards_[0];
     auto &q = fab_.compute(0);
+    if (opt_.logit_cap > 0.f || opt_.logit_mult != 1.f) k::df_cap_keys(q, rb, cd.keys, opt_.logit_mult, opt_.logit_cap);
     q.memcpy(cd.noise, host_ + kNoiseOff, static_cast<size_t>(ns) * sizeof(k::DraftNoiseRec));  // read at replay
     if (cfg_.kind == DFlashConfig::Kind::dspine) {
       const k::DsTail tail{cd.res, H, eps, cd.brms, cd.bmsg};
@@ -912,6 +985,59 @@ void DFlash::submit(int ns, int ctx_rows, int block_rows, int ctx_row0, int tree
   mark(9);
 }
 
+int DFlash::tree_nodes(int ns, int block_rows, int step_seqs) const {
+  if (!drafts_trees_at(std::max(ns, step_seqs)) || block_rows < 2) return 0;
+  return std::min({block_rows > k::kStepRows8 ? opt_.tree_wide : opt_.tree, k::kTreeRows - 1, block_rows - 1});
+}
+
+size_t DFlash::graph_cap() const {
+  double gib = std::numeric_limits<double>::infinity();  // the smallest card's
+  for (size_t c = 0; c < cards_.size(); ++c)
+    gib = std::min(gib, static_cast<double>(fab_.compute(c).get_device().get_info<sycl::info::device::global_mem_size>()) / 1073741824.0);
+  return draft_graph_cap(util::env_int("XEN_DRAFT_GRAPHS"), util::env_starts_with_one("XEN_STEP_GRAPHS"), opt_.graphs_large, gib);
+}
+
+// A pass's launches recorded from the key's start parity, one graph per card; nothing runs and par_ stays.
+DFlash::Graph DFlash::record(const GraphKey &key) {
+  namespace sx = sycl::ext::oneapi::experimental;
+  const auto [ns, ctx_rows, block_rows, ctx_row0, start_par, tree] = key;
+  const auto tr = std::chrono::steady_clock::now();
+  const size_t C = cards_.size();
+  std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
+  for (size_t c = 0; c < C; ++c) g.emplace_back(fab_.compute(c).get_context(), fab_.compute(c).get_device());
+  const int p0 = par_;
+  par_ = start_par;
+  for (size_t c = 0; c < C; ++c) g[c].begin_recording(fab_.compute(c));
+  try {
+    submit(ns, ctx_rows, block_rows, ctx_row0, tree);
+  } catch (...) {
+    for (size_t c = 0; c < C; ++c) g[c].end_recording();
+    par_ = p0;
+    throw;
+  }
+  for (size_t c = 0; c < C; ++c) g[c].end_recording();
+  Graph e;
+  e.end_par = par_;
+  par_ = p0;
+  for (size_t c = 0; c < C; ++c) e.exec.push_back(g[c].finalize());
+  ++graphs_n_;
+  graphs_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
+  return e;
+}
+
+int DFlash::record_pass(const DraftPassShape &p) {
+  if (opt_.profile || p.ns < 1 || p.ns > opt_.slots || p.ctx_rows < 0 || p.block_rows < 2 || p.block_rows > cfg_.block || p.ns * std::max(p.ctx_rows, p.block_rows) > rows_)
+    return 0;
+  int n = 0;
+  for (const int par : {par_, par_ ^ 1}) {  // a pass with context rows flips the parity of the next one's start
+    const GraphKey key{p.ns, p.ctx_rows, p.block_rows, 0, par, tree_nodes(p.ns, p.block_rows, p.step_seqs)};
+    if (graphs_.count(key) || graphs_.size() >= graph_cap()) continue;
+    graphs_.emplace(key, record(key)).first->second.used = ++graph_tick_;
+    ++n;
+  }
+  return n;
+}
+
 std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int ctx_rows, int block_rows, int ctx_row0, int step_seqs) {
   const int ns = static_cast<int>(segs.size());
   if (ns < 1 || ns > k::kMaxSegs || ctx_rows < 0 || block_rows < 0 || block_rows == 1 || ctx_row0 < 0 || ctx_row0 + ns * ctx_rows > rows_ || ns * block_rows > rows_ ||
@@ -932,15 +1058,18 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
     // the block reads the ring below its start: the deferred rows first (this pass's own context rows rewrite from ctx_p0)
     for (const auto &g : segs) settle(g.slot, ctx_rows > 0 ? g.ctx_p0 : g.start);
   }
-  for (size_t c = 0; c < C; ++c) fab_.compute(c).wait();  // the pinned words of the last pass are free
+  // The pinned words of the last pass are free: only a pass's launches read or write them, and they are its graphs'.
+  // Waited at the pass's end already, unless an error ended that wait early. XEN_UNFUSED's draft_wait bit drains the
+  // queues here and at the pass's end, as before: no GPU has shown yet that a graph's event ends after its host copies.
+  static const bool drain = !util::fused(util::Fused::draft_wait);
+  for (sycl::event &e : pass_ev_) e.wait();
+  for (size_t c = 0; c < C && drain; ++c) fab_.compute(c).wait();
   const auto t0 = std::chrono::steady_clock::now();
   // A tree for one greedy sequence (DFlash 2's selector or DSpine's), or a tree per segment for steps of up to tree_seqs
   // sequences. Sampled segments draft the same tree (the engine walks it with the sampler's draws); with
   // DFlashOptions::tree_noise (DSpine) their tree scores also carry those draws. The tree holds at most the step's depth (block_rows - 1 drafts):
   // a best-first tree of that budget, not the preorder prefix of a larger one (several sequences draft shallower blocks).
-  const int tree = drafts_trees_at(std::max(ns, step_seqs)) && block_rows >= 2
-                       ? std::min({block_rows > k::kStepRows8 ? opt_.tree_wide : opt_.tree, k::kTreeRows - 1, block_rows - 1})
-                       : 0;
+  const int tree = tree_nodes(ns, block_rows, step_seqs);
   tree_par_.assign(static_cast<size_t>(ns), {});
   int32_t *ids = host_ + kIdsOff, *rec = host_ + kRecOff, *anc = host_ + kAnchorOff;
   std::memset(rec, 0, k::kMaxSegs * k::kSegRec * 4);
@@ -955,9 +1084,10 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
     anc[i] = g.anchor;
     for (int r = 0; r < block_rows; ++r) ids[i * block_rows + r] = r == 0 ? g.anchor : static_cast<int32_t>(cfg_.mask_id);
   }
-  if (opt_.profile) {  // stage waits inside: no graph
+  if (opt_.profile) {  // stage waits inside: no graph, the pass ends with the queues drained
     submit(ns, ctx_rows, block_rows, ctx_row0, tree);
     ++stage_passes_;
+    for (size_t c = 0; c < C; ++c) fab_.compute(c).wait_and_throw();
   } else {
     // One recorded graph per card per (segments, context rows, block rows, first context row, start parity); every
     // per-pass input is in the pinned words / device records.
@@ -965,13 +1095,9 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
     auto it = graphs_.find(key);
     if (it == graphs_.end()) {
       // Bounded: each pass graph holds ~10 MiB of device memory per card, and mixed concurrency with adaptive draft depths
-      // keeps producing new keys (unbounded, multi-agent traffic filled 24 GB cards in 15-25 min). Every pass ends with
-      // both cards drained (below), so an evicted graph is never in flight.
-      static const size_t cap = [] {
-        if (const auto n = util::env_int("XEN_DRAFT_GRAPHS")) return static_cast<size_t>(std::max<long long>(4, *n));
-        // qwen35 decode step graphs (XEN_STEP_GRAPHS=1) share the same ~1 GiB per card: 72 pass graphs + 32 step graphs
-        return util::env_starts_with_one("XEN_STEP_GRAPHS") ? size_t{72} : size_t{96};
-      }();
+      // keeps producing new keys (unbounded, multi-agent traffic filled 24 GB cards in 15-25 min). Every pass waits for
+      // its graphs on every card (below, and at the next pass's start), so an evicted graph is never in flight.
+      const size_t cap = graph_cap();
       while (graphs_.size() >= cap) {
         auto lru = graphs_.begin();
         for (auto g = graphs_.begin(); g != graphs_.end(); ++g)
@@ -980,34 +1106,18 @@ std::vector<std::vector<int32_t>> DFlash::pass(const std::vector<Seg> &segs, int
         if (graphs_evicted_++ == 0)
           std::fprintf(stderr, "dflash: pass graphs at the cap of %zu (XEN_DRAFT_GRAPHS): the least recently used is evicted from now on\n", cap);
       }
-      namespace sx = sycl::ext::oneapi::experimental;
-      const auto tr = std::chrono::steady_clock::now();
-      std::vector<sx::command_graph<sx::graph_state::modifiable>> g;
-      for (size_t c = 0; c < C; ++c) g.emplace_back(fab_.compute(c).get_context(), fab_.compute(c).get_device());
-      const int p0 = par_;
-      for (size_t c = 0; c < C; ++c) g[c].begin_recording(fab_.compute(c));
-      try {
-        submit(ns, ctx_rows, block_rows, ctx_row0, tree);
-      } catch (...) {
-        for (size_t c = 0; c < C; ++c) g[c].end_recording();
-        par_ = p0;
-        throw;
-      }
-      for (size_t c = 0; c < C; ++c) g[c].end_recording();
-      Graph e;
-      e.end_par = par_;
-      par_ = p0;
-      for (size_t c = 0; c < C; ++c) e.exec.push_back(g[c].finalize());
-      it = graphs_.emplace(key, std::move(e)).first;
-      ++graphs_n_;
-      graphs_ms_ += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - tr).count();
+      it = graphs_.emplace(key, record(key)).first;
     }
     it->second.used = ++graph_tick_;
     // both cards' graphs in flight together: the mailbox waits inside pair up across the cards
-    for (size_t c = 0; c < C; ++c) fab_.compute(c).ext_oneapi_graph(it->second.exec[c]);
+    pass_ev_.resize(C);
+    for (size_t c = 0; c < C; ++c) pass_ev_[c] = fab_.compute(c).ext_oneapi_graph(it->second.exec[c]);
     par_ = it->second.end_par;
+    // The graphs' ends, not the queues': card 0's graph ends with the copies of the drafts and their keys into the
+    // pinned words (read below), and every card's graph holds its readers of the pinned words.
+    for (sycl::event &e : pass_ev_) e.wait_and_throw();
+    for (size_t c = 0; c < C && drain; ++c) fab_.compute(c).wait_and_throw();
   }
-  for (size_t c = 0; c < C; ++c) fab_.compute(c).wait_and_throw();
   std::vector<std::vector<int32_t>> out(static_cast<size_t>(ns));
   if (keep_probs_ && rb > 0 && probs_.empty()) probs_.resize(static_cast<size_t>(opt_.slots));
   if (rb > 0 && tree > 0) {  // the tree's nodes (join order) as verify rows (preorder), per segment

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen38 MoE weights per (card, layer) for kernels::moe_decode.
 //
 // Router: mlp.gate (512 rows) with mlp.shared_expert_gate appended (bf16, 528 rows padded).
@@ -28,7 +29,8 @@ kernels::MoeBlobLayout moe_blob_layout(const ExpertLayout &lay);
 // A split between two cards is in whole pieces of expert_span_piece columns and leaves no card fewer than
 // kExpertSpanLeast: 64-column pieces keep the int4 experts' 64-k halves whole on both cards (W4A8 decode, the
 // rotated basis and the CPU path read halves; 32-column pieces would also change the decode down k split), FP8
-// experts' 128 x 128 scale blocks may not be cut, and 128 columns is the narrowest span the kernels are tested at.
+// experts' 128 x 128 scale blocks and int8 experts' 128-k code blocks may not be cut, and 128 columns is the narrowest
+// span the kernels are tested at.
 inline constexpr int kExpertSpanLeast = 128;
 [[nodiscard]] int expert_span_piece(const Config &cfg);
 // Two cards' spans nearest to the weights (card 0's first) among the legal ones; a boundary exactly between two
@@ -39,8 +41,8 @@ inline constexpr int kExpertSpanLeast = 128;
 // "384:256 of 640 expert columns": a table as the load log and the plan name it.
 [[nodiscard]] std::string expert_spans_text(const Config &cfg, const util::CardSpans &spans);
 // The routed experts' blob on the card `shape` is for (MoeSet::shape_of) and its stride: the TP blob of the card's span
-// (int4: kernels::moe_tp_layout; FP8, Config::fp8_experts: kernels::fp8_expert_layout, TP only) or the EP owner's full
-// int4 blob.
+// (int4: kernels::moe_tp_layout; FP8, Config::fp8_experts: kernels::fp8_expert_layout, TP only; int8,
+// Config::int8_experts: kernels::i8_expert_layout, TP only) or the EP owner's full int4 blob.
 kernels::MoeBlobLayout expert_card_layout(const Config &cfg, const kernels::MoeShape &shape, size_t *stride = nullptr);
 // Every card's blob stride ([card], shape.cards entries): the bytes between two of its blobs. The cards' strides
 // differ when their spans do, so whatever allocates, addresses, copies or hashes a card's blob takes that card's entry:

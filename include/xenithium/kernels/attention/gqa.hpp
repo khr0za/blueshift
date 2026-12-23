@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · dense gated GQA decode: the full-attention layers of the dense
 // Qwen3.8-27B (arch qwen35), rows = 1..8 speculative tokens of one or several sequences, one card's heads.
 //
@@ -38,6 +39,7 @@
 #include <sycl/sycl.hpp>
 
 #include "xenithium/kernels/gemm/dense.hpp"
+#include "xenithium/kernels/attention/gqa_index.hpp"  // kGqaSplits, kGqaWinSplits, the window / gate-column maths
 #include "xenithium/kernels/attention/qsa.hpp"  // QsaKv, the page / rope constants, the host references
 #include "xenithium/kernels/gemm/lora.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
@@ -47,8 +49,6 @@ namespace xenithium::kernels {
 
 using gqa_bf16 = sycl::ext::oneapi::bfloat16;
 
-inline constexpr int kGqaSplits = 64;  // most context splits per (row, kv head)
-inline constexpr int kGqaWinSplits = 16;  // a windowed layer's splits (GqaShape::window)
 // Page-selected decode attention (opt-in). A page's keys are bounded per kv head by their
 // elementwise min / max (GqaCache::kmin / kmax, kept by every K write when allocated); a step with GqaStep::select = B pages
 // scores every page of a segment's context per kv head by the largest over its rows' q heads of the page score below,
@@ -89,6 +89,13 @@ struct GqaShape {
   // 128 dims, the partial o / sums reduced through SLM in item order) instead of every item walking all splits for its
   // 8 dims. head_dim 128 without the gate only. Other bits than the walk.
   bool split_merge = false;
+  // Arch muse (Muse Glimmer: 32 q / 2 kv heads x 128, grp 16, gate): weightless q / k norms (qk_norm with null
+  // GqaWeights::q_norm / k_norm), q = bf16(norm(q) x q_scale) in one rounding before the rope; window 2048 + rot 128 on its
+  // sliding layers (win_splits: 34 splits), window 0 + rot 0 on its global ones; no sinks. gate_block: the projection's
+  // gate rows follow all q rows, [q: hq x 128 | gate: hq x 128 | k | v], not q | gate per head. head_dim 128 with the gate
+  // is built for gate_block only; q_scale != 1 needs gate_block and the weightless norms.
+  float q_scale = 1.f;
+  bool gate_block = false;
   // The interleaved M-RoPE (qwen35 image input). A row's rope row is, in order: rope_rows + r x rot when
   // rope_rows is set (a many-row call's own rows, bf16 cos | sin: image rows mix three positions per frequency); else,
   // with mrope, the 1-D table's row at position + delta, delta = the segment record's word kSegRope (records) or
@@ -110,6 +117,8 @@ struct GqaShape {
   int q_n() const { return hq() * (gate ? 2 : 1) * head_dim; }  // q (| gate) per head
   int qkv_n() const { return q_n() + 2 * hkv() * head_dim; }    // ... | k | v
   int o_k() const { return hq() * head_dim; }
+  int q_stride() const { return gqa_q_stride(gate, gate_block, head_dim); }  // columns between two q heads
+  int win_splits() const { return head_dim == 128 && grp() == 16 ? gqa_wide_win_splits(window) : kGqaWinSplits; }  // a windowed layer's splits
   int kv_elem() const { return kv == QsaKv::bf16 ? 2 : 1; }  // K's element bytes (int8-v4: K int8)
   // int8-v4 = K int8 as int8 KV, V rotated per 32-dim block by H32 / sqrt(32) (vrot.hpp: every attention finish rotates
   // the output row back before the gate), then as int4 codes (two per byte, dim 2j in the low nibble) with one bf16
@@ -136,9 +145,10 @@ struct GqaWeights {
   const gqa_bf16 *sinks = nullptr;
   W4Mat qkv;  // [q|gate of each head | k | v] of this card's heads x hidden
   W4Mat o;    // [hidden][hq x 256]: this card's k slice of o_proj
-  const gqa_bf16 *q_norm = nullptr, *k_norm = nullptr;  // [256]
+  const gqa_bf16 *q_norm = nullptr, *k_norm = nullptr;  // [256]; both null with qk_norm = weightless (GqaShape::gate_block shapes only)
   // Dense projections of the same layout (the qwen35 MTP drafter's bf16 layer, stored int8 per row or bf16) in
-  // place of qkv / o when valid (dense_gemm in gqa_decode, pf_dense in gqa_kv_rows); the W4 fields then stay empty.
+  // place of qkv / o when valid (dense_gemm in gqa_decode, pf_dense in gqa_kv_rows, gqa_rows and gqa_rows_o); the W4
+  // fields then stay empty.
   DenseWeights qkv_d, o_d;
   // The layer's adapter deltas (null: none, the layer runs exactly as without the field). gqa_decode, gqa_rows and
   // gqa_rows_o add them; a caller that runs the q|k|v projection itself (sc.qkv_ready) adds them with gqa_lora_qkv.
@@ -437,16 +447,17 @@ void gqa_decode_fa_set(bool on);
 // split's units then share a block's selected pages instead of its tiles.
 sycl::event gqa_attn_fa(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word, const float *y, int ldy,
                         const gqa_bf16 *qb, gqa_bf16 *attn, int rows_per_group = 0, bool p_lo = true, int qk = 0, const gqa_bf16 *sinks = nullptr,
-                        const GqaPageSets *page_sets = nullptr);
-// gqa_attn_fa (16 rows per group) on a decode step's one segment of m <= 16 rows: positions and slot from the
+                        const GqaPageSets *page_sets = nullptr, sycl::event *merge_ev = nullptr);
+// gqa_attn_fa (8 or 16 rows per group) on a decode step's one segment of m <= 16 rows: positions and slot from the
 // segment record rec (stride >= kSegRec; stride 0: rec is a bare position word, slot 0) over c's slot page table.
 // tree: the segment may be a DDTree (record kSegTree): each row reads the context below the segment and its ancestors.
 sycl::event gqa_attn_fa_decode(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *rec, int stride, const float *y, int ldy,
-                               const gqa_bf16 *qb, gqa_bf16 *attn, bool p_lo, int qk, bool tree = false);
+                               const gqa_bf16 *qb, gqa_bf16 *attn, bool p_lo, int qk, bool tree = false, sycl::event *merge_ev = nullptr);
 // The rows per work-group gqa_attn_fa runs for rows_per_group (0 = the shape's default): the row block that shares a page set.
 int gqa_attn_fa_rows(const GqaShape &s, int rows_per_group);
 sycl::event gqa_attn_fa_trained(sycl::queue &q, const GqaShape &s, int m, const GqaCache &c, const int32_t *pos_word,
-                               const float *y, int ldy, const gqa_bf16 *qb, gqa_bf16 *attn, const GqaTrainedPrefill &plan);
+                               const float *y, int ldy, const gqa_bf16 *qb, gqa_bf16 *attn, const GqaTrainedPrefill &plan,
+                               sycl::event *merge_ev = nullptr);
 // gqa_attn_sdpa (gqa_sdpa.cpp, oneDNN Graph): the prefill attention on oneDNN's fused GQA kernel
 // (`sdpa,ocl:micro`), one kv head per call: gather the head's context [0, pos0 + m) from the pages into contiguous f16
 // K | V (int8: f16(code x scale); bf16: f16(value)), q to f16, then softmax(q . K^T / 16) . V with oneDNN's bottom-right

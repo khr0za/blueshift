@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · QSA decode (see qsa.hpp for the semantics, the cache layout and the row protocol).
 #include "xenithium/kernels/attention/qsa.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
@@ -179,14 +180,17 @@ sycl::event prep(sycl::queue &q, const QsaShape &s, int rows, const QsaWeights &
           // sub-group, broadcast through SLM (not once per lane).
           namespace imf = sycl::ext::intel::math;
           constexpr bool V4 = KV == QsaKv::i8v4;
-          constexpr float vq = V4 ? 7.f : 127.f;  // V's largest code
           const float ka = sycl::reduce_over_group(grp, sycl::fabs(kn), sycl::maximum<float>());
-          const float va = sycl::reduce_over_group(grp, sycl::fabs(vv), sycl::maximum<float>());
-          const bool kz = !(ka > 0.f), vz = !(va > 0.f);
+          const bool kz = !(ka > 0.f);
+          [[maybe_unused]] bool vz = true;
           if (d == 0) qd[0] = kz ? 0.f : imf::fdiv_rn(127.f, ka);
-          if (!V4 && d == 64) qd[1] = vz ? 0.f : imf::fdiv_rn(vq, va);
           if (d == 128) qd[2] = kz ? 0.f : imf::fdiv_rn(ka, 127.f);
-          if (!V4 && d == 192) qd[3] = vz ? 0.f : imf::fdiv_rn(va, vq);
+          if constexpr (!V4) {
+            const float va = sycl::reduce_over_group(grp, sycl::fabs(vv), sycl::maximum<float>());
+            vz = !(va > 0.f);
+            if (d == 64) qd[1] = vz ? 0.f : imf::fdiv_rn(127.f, va);
+            if (d == 192) qd[3] = vz ? 0.f : imf::fdiv_rn(va, 127.f);
+          }
           sycl::group_barrier(grp);
           reinterpret_cast<int8_t *>(kp)[slot * kD + d] = kz ? int8_t(0) : i8_enc(kn, qd[0]);
           if constexpr (V4) {  // the row rotated per 32-dim block (vrot.hpp), then two codes per byte: dim d (even)
@@ -651,11 +655,11 @@ sycl::event qsa_trained_dec_xmx_score(sycl::queue &q, const float *query, const 
   });
 }
 
-int qsa_select_chunk(int bound) { return bound <= kQsaSelWholeMax ? bound : kQsaChunk; }
+int qsa_select_chunk(int bound) { return bound <= kQsaSelWholeMax || bound > kQsaMaxBlocks ? bound : kQsaChunk; }
 
 sycl::event qsa_select(sycl::queue &q, int rows, const uint32_t *score, int stride, const int32_t *nblk, int bound, const QsaScratch &sc,
                        sycl::event *merge, int chunk) {
-  if (rows<1 || bound<1 || bound>kQsaMaxBlocks || stride<bound || !score || !nblk || !sc.sel || !sc.sel_n)
+  if (rows<1 || bound<1 || bound>kQsaSelMaxKeys || stride<bound || !score || !nblk || !sc.sel || !sc.sel_n)
     throw std::invalid_argument("qsa_select: invalid rows, score bounds or output buffers");
   if (chunk <= 0) chunk = qsa_select_chunk(bound);
   if (chunk >= bound) {  // one work-group per row
@@ -708,7 +712,7 @@ sycl::event qsa_select(sycl::queue &q, int rows, const uint32_t *score, int stri
 }
 
 sycl::event qsa_select_rows(sycl::queue &q, int rows, const uint32_t *score, int stride, const int32_t *nblk, int bound, const QsaScratch &sc) {
-  if (rows < 1 || bound < 1 || bound > kQsaMaxBlocks || stride < bound || !score || !nblk || !sc.sel || !sc.sel_n)
+  if (rows < 1 || bound < 1 || bound > kQsaSelMaxKeys || stride < bound || !score || !nblk || !sc.sel || !sc.sel_n)
     throw std::invalid_argument("qsa_select_rows: invalid rows, score bounds or output buffers");
   int32_t *sel = sc.sel, *sel_n = sc.sel_n;
   constexpr int K = kQsaTopBlocks;
@@ -1523,12 +1527,6 @@ size_t qsa_part_floats(const QsaShape &s, int rows) { return static_cast<size_t>
 size_t qsa_part_floats_tiles(const QsaShape &s, int rows, int tpw) {
   return static_cast<size_t>(rows) * s.hkv() * qsa_part_slots(tpw) * s.attn_grp() * kPartStride;
 }
-bool qsa_pf_xmx_fits(const QsaShape &s) {
-  if (s.kv != QsaKv::i8 && s.kv != QsaKv::i8v4) return false;
-  if (s.kv_ways() > 1) return s.hkv() == 1 && s.attn_grp() == kQsaPfXmxSplitGroup;
-  return std::ranges::find(kQsaPfXmxGroups, s.lgrp()) != kQsaPfXmxGroups.end();
-}
-size_t qsa_pf_xmx_qcode_bytes(const QsaShape &s, int rows) { return static_cast<size_t>(rows) * s.hkv() * qsa_pf_xmx_qcode_row_bytes(s.attn_grp()); }
 
 QsaEvents qsa_decode(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x, const QsaWeights &w, const QsaCache &c, const bf16 *rope,
                      const QsaStep &step, const QsaScratch &sc, const PairWire *wire, int wire_parity, bf16 *out, int qkv_ks, int o_ks) {
@@ -1563,7 +1561,8 @@ QsaEvents qsa_decode(sycl::queue &q, const QsaShape &s, int rows, const bf16 *x,
   if (step.tree) decode_middle<true>(q, s, rows, w, c, rope, sw, sc, blk_bound, stride, step.every, e);
   else decode_middle<false>(q, s, rows, w, c, rope, sw, sc, blk_bound, stride, step.every, e);
   e.o = dense_gemm(q, rows, sc.attn, w.o, sc.partial, o_ks);
-  e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
+  if (sc.pending) *sc.pending = PairSum{rows, s.hidden, sc.partial, wire, wire_parity, out};
+  else e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
   return e;
 }
 
@@ -1695,20 +1694,27 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   if (qsa_kv_scaled(s.kv) && (!c.ks || !c.vs)) throw std::invalid_argument("qsa_rows: 8-bit KV needs scale pools");
   check_v_mean(s, w, "qsa_rows");
   check_pair(s, rs.pend, rs.pair, m, "qsa_rows");
+  // the owner selection's part of a call split in two (QsaRowsScratch::call_part)
+  const bool owner = rs.between && rs.sel_hi > rs.sel_lo;
+  if (rs.call_part != QsaRowsPart::all && !owner) throw std::invalid_argument("qsa_rows: a call in two parts needs the owner selection");
+  const bool first_part = rs.call_part != QsaRowsPart::rest, last_part = rs.call_part != QsaRowsPart::select;
   // score rows spaced by this call's blocks (or the bound's), not the capacity's (the same bits)
   const int stride = static_cast<int>(qsa_score_words(static_cast<int>(bound ? *bound : pos0 + m)) / kM);
   QsaEvents e;
-  // one launch when both bodies pair (m <= 16: direct qkv + one-tile idx; the same bits)
-  e.idx = pf_dense_pair(q, m, w.qkv, x, s.hidden, PfOut{rs.y, nullptr, w.qkv.n}, w.idx, x, s.hidden, PfOut{rs.yi, nullptr, w.idx.n}, true, nullptr,
-                        rs.a8.on());  // qkv on W8A8 when set, idx on bf16 weights
-  e.qkv = e.idx;
   // prefill profiling (rs.trace): each launch's event under its stage
   auto traced = [&](QsaStage stage, const sycl::event &ev) {
     if (rs.trace) rs.trace->add(static_cast<int>(stage), ev);
     return ev;
   };
-  traced(QsaStage::projections, e.idx);
-  if (rs.v_sum) traced(QsaStage::projections, v_sum_rows(q, s, m, rs.y, w.qkv.n, rs.v_sum));
+  if (first_part) {
+    // one launch when both bodies pair (m <= 16: direct qkv + one-tile idx; the same bits)
+    e.idx = pf_dense_pair(q, m, w.qkv, x, s.hidden, PfOut{rs.y, nullptr, w.qkv.n}, w.idx, x, s.hidden, PfOut{rs.yi, nullptr, w.idx.n}, true, nullptr,
+                          rs.a8.on());  // qkv on W8A8 when set, idx on bf16 weights
+    e.qkv = e.idx;
+    traced(QsaStage::projections, e.idx);
+    // (a call in two parts sums its rows once: in this part)
+    if (rs.v_sum) traced(QsaStage::projections, v_sum_rows(q, s, m, rs.y, w.qkv.n, rs.v_sum));
+  }
   // prep over the chunk: every row's K / V / compressed keys are in the cache before any row reads
   QsaScratch v = sc;
   v.y = rs.y;
@@ -1719,8 +1725,10 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
   // the chunk is one segment: slice 0's word (a record with word_stride >= kSegRec) names the slot
   const int rec_stride = word_stride >= kSegRec ? word_stride : 0;
   const SegW all{words, rec_stride, 0};
-  e.prep = traced(QsaStage::prep, prep_kv(q, s, m, w, c, rope, all, v, m, rs.rope_rows));
-  traced(QsaStage::prep, ring_tail(q, m, w.idx.n, all, rs.yi, c.ring));
+  if (first_part) {
+    e.prep = traced(QsaStage::prep, prep_kv(q, s, m, w, c, rope, all, v, m, rs.rope_rows));
+    traced(QsaStage::prep, ring_tail(q, m, w.idx.n, all, rs.yi, c.ring));
+  }
   // the batch's scratch: its rows of the per-row buffers, the shared per-batch ones
   auto batch_of = [&](int b) {
     QsaScratch u = v;
@@ -1751,13 +1759,13 @@ QsaEvents qsa_rows(sycl::queue &q, const QsaShape &s, int m, const bf16 *x, cons
     return true;
   };
   // the selects of this card's rows first, then the caller's share, then every row's attention
-  const bool owner = rs.between && rs.sel_hi > rs.sel_lo;
-  if (owner) {
+  if (owner && first_part) {
     if (rs.sel_lo % kM || rs.sel_lo < 0 || rs.sel_hi > m) throw std::invalid_argument("qsa_rows: the owner rows [sel_lo, sel_hi) of the call (sel_lo on a 4-row slice)");
     bool any = false;
     for (int b = rs.sel_lo; b < rs.sel_hi; b += kQsaRowsBatch) any |= select_rows(b, std::min(kQsaRowsBatch, rs.sel_hi - b));
     (*rs.between)(any ? &e.merge_sel : nullptr);
   }
+  if (!last_part) return e;
   // The prefill walks pf_tiles() tiles per work-group (online softmax), a batch of rows per launch, then the batch's
   // merge. The split by tokens instead walks a row's whole half in one work-group whose states go straight to the pair
   // (attn's kWhole): one launch over the call's rows after every select, no partials and no fold. With the decode's

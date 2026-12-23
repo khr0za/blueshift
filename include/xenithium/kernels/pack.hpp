@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · weight packers and exact CPU references (host-only: no SYCL).
 // The packed layouts are what the DPAS kernels read directly; they are defined here once
 // and used by the kernels, the loader (which packs ~24K experts per load) and the tests.
@@ -141,7 +142,7 @@ uint16_t bf16_bits(float v);  // round to nearest even
 // so the loop vectorises. dst may equal src.
 // Engine (DenseSpec:Store:w4r): one BF16 row of k values (k % 128 == 0) -> compressed-tensors words (code i
 // of word j = column 8 j + i at bits 4 i, stored q + 8) and fp16 scale bits per 128-group. Plain (mse false): s =
-// fp16(-extreme / 8), the group's largest |w| on code -8 (the AutoRound sign convention, == xenithium-bake head4-calib's
+// fp16(-extreme / 8), the group's largest |w| on code -8 (the AutoRound sign convention, == blueshift-bake head4-calib's
 // RTN); mse: s = fp16(-extreme / 8 x alpha) for the alpha in {1.00, 0.99.., 0.70} with the least squared error over the
 // group (ties: the larger alpha). q = clamp(rint(w / s), -8, 7); an all-zero group gets scale 0 and code 8.
 inline void quantize_w4_row(const uint16_t *row, int64_t k, uint32_t *words, uint16_t *scales, bool mse = false) {
@@ -205,6 +206,21 @@ void dense_ref_i2(const float *x, const uint8_t *codes, const float *scale, int 
 // y[m][n] = x[m][k]. W^T in double: bf16 weights, or int8 codes x per-row scale.
 void dense_ref_bf16(const float *x, const uint16_t *w, int m, int n, int k, double *y);
 void dense_ref_i8(const float *x, const int8_t *codes, const float *scale, int m, int n, int k, double *y);
+
+// ---- int8 with one scale per (output row, 32 consecutive k): DenseKind::i8g32 ---------------------------
+// The codes lie in the int8 tile layout above (pack_dense_i8). The scales are bf16 bits beside the code blocks: 64 per
+// (128-k group g, tile t), [g][t][32-k group of g (4)][lane (16)], then the k % 128 tail as [t][32-k group][lane]. So one
+// 128-byte load holds a code block's scales. 1 + 2 / 32 bytes per weight. n % 16 == 0, k % 32 == 0.
+inline constexpr int kI8G32 = 32;
+inline size_t i8g32_scales(int n, int k) { return static_cast<size_t>(n) * (k / kI8G32); }  // bf16 values
+size_t dense_elem(int n, int k, int row, int col);  // the packed position of element (row, col), bf16 and int8 tiles
+size_t i8g32_scale_elem(int n, int k, int row, int group);  // the packed position of scale (row, k / 32 = group)
+// w bf16 bits [n][k] -> codes [n][k] and scale bf16 bits [n][k / 32]: scale = bf16(amax / 127), code = rne(w / scale)
+// clamped to +-127. A group whose scale rounds to 0 has scale 0 and codes 0. A group depends on its own 32 values only.
+void quantize_i8g32_rows(const uint16_t *w, int n, int k, int8_t *codes, uint16_t *scale);
+void pack_i8g32_scales(const uint16_t *scale, int n, int k, uint16_t *out);
+// y[m][n] = sum over the 32-k groups in order of (sum_{k in group} x codes) x scale, in double; unpacked codes and scales.
+void dense_ref_i8g32(const float *x, const int8_t *codes, const uint16_t *scale, int m, int n, int k, double *y);
 // W8A8 prefill: y[m][n] = (sum over the 128-k groups g in order of float(sum_{k in g} aq[r][k] *
 // codes[c][k]) * as[g][r]) * scale[c]; aq [m][k] int8 activations, as their group scales, group-major
 // [gpr][lds] (gpr = ceil(k / 128), a short last group; dense.hpp's PfA8 layout). The device sums each group in

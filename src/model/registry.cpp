@@ -1,9 +1,15 @@
+// Changed by khr0za.
 // The architecture registry: one line per supported model family.
 #include <algorithm>
 #include <stdexcept>
 
+#include "xenithium/arch/deepseek4/arch.hpp"
+#include "xenithium/arch/deepseek41/arch.hpp"
 #include "xenithium/arch/flint/arch.hpp"
+#include "xenithium/arch/glm53/arch.hpp"
+#include "xenithium/arch/inkling2/arch.hpp"
 #include "xenithium/arch/llama/arch.hpp"
+#include "xenithium/arch/muse_glimmer/arch.hpp"
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
@@ -71,6 +77,11 @@ const std::vector<ArchEntry> &arch_registry() {
       arch::qwen35::entry(),
       arch::llama::entry(),
       arch::flint::entry(),
+      arch::muse_glimmer::entry(),
+      arch::glm53::entry(),
+      arch::deepseek4::entry(),
+      arch::deepseek41::entry(),
+      arch::inkling2::entry(),
       arch::nemochonk::entry(),
   };
   return entries;

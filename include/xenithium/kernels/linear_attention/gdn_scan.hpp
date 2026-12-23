@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · Gated DeltaNet prefill recurrence as a chunked bf16-DPAS scan.
 // gdn_rows' step 5 (gdn_rows.hpp) over full chunks of 64 rows. Per value head, row form:
 // S *= a_t; d = (v_t - S k_t) b_t; S += d k_t^T; o_t = bf16(S q_t)
@@ -51,7 +52,7 @@ GdnScanSizes gdn_scan_sizes(const GdnShape &s, int rows_max);
 // The gated RMSNorm folded into the scan's output (gdn_rows step 6 on the scan's rows): with y
 // set, the scan stores y = bf16(o * rsqrt(mean(o^2) + eps) * w * sigmoid(bf16(z))) of each output row
 // (o = the bf16 output row) instead of o. z row r at z + r * ldz (+ head * 128). The same expression as
-// gdn_rows' norm, so the same bits; gdn_rows then norms only the row core's lead / trail rows.
+// gdn_rows' norm, so the same bits. gdn_rows' row core takes this struct too, for the lead / trail rows it norms.
 struct GdnScanNorm {
   const float *z = nullptr;
   int ldz = 0;

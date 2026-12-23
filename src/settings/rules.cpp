@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · rule conditions, what a rule reads, and the rules that hold for every arch.
 #include "xenithium/settings/rule.hpp"
 
@@ -132,6 +133,11 @@ bool past_kernel_limit(const View &v) {
 }
 std::string kernel_limit_text(const View &v) { return "at most " + with_commas(v.profile().max_context) + " for this model (the attention kernels' limit)"; }
 
+// XEN_Q38_CARD picks TP1's card and TP2's first one. Inkling 2 opens cards 0 and 1 at TP2, whatever it says.
+bool q38_card_read(const View &v) {
+  const std::string_view tp = v.get("XEN_Q38_TP");
+  return tp == "1" || (tp == "2" && v.profile().arch != "inkling2");
+}
 bool pool_below_context(const View &v) {
   const auto pool = v.integer("XEN_KV_POOL_TOKENS"), ctx = v.integer("XEN_CONTEXT");
   return pool && ctx && *pool > 0 && *pool < *ctx;
@@ -185,9 +191,11 @@ std::vector<Rule> make_generic_rules() {
       {.id = "draft-head.needs-checkpoint-drafter", .keys = {"XEN_DRAFT_HEAD"}, .when = is("XEN_DRAFTER", "1"), .why = "needs the checkpoint drafter on"},
       {.id = "prefix-cache.needs-cache",
        .keys = {"XEN_PREFIX_CACHE_GIB", "XEN_PREFIX_MARK_MIN", "XEN_PREFIX_LIVE", "XEN_PC_MARK_LAST", "XEN_PC_SLOT_RESERVE", "XEN_PC_FORK_UNSHARED",
-                "XEN_PC_LCP_LOG"},
+                "XEN_PC_LCP_LOG", "XEN_KV_STORE_DIR", "XEN_KV_STORE_DISK_GIB", "XEN_KV_STORE_RAM_GIB", "XEN_KV_STORE_DAYS"},
        .when = is("XEN_PREFIX_CACHE", "1"),
        .why = "needs the prefix cache on"},
+      {.id = "kv-store.needs-folder", .keys = {"XEN_KV_STORE_DISK_GIB", "XEN_KV_STORE_RAM_GIB", "XEN_KV_STORE_DAYS"}, .when = set("XEN_KV_STORE_DIR"),
+       .why = "needs a KV store folder (XEN_KV_STORE_DIR)"},
       {.id = "vision.needs-image-input",
        .keys = {"XEN_VISION_MAX_PIXELS", "XEN_VISION_IMAGES", "XEN_VISION_FFMPEG", "XEN_MEDIA_URLS", "XEN_MEDIA_DOMAINS", "XEN_MEDIA_TIMEOUT",
                 "XEN_VIDEO_MAX_PIXELS", "XEN_VIDEO_FPS", "XEN_VISION_PROFILE"},
@@ -197,11 +205,13 @@ std::vector<Rule> make_generic_rules() {
        .why = "needs a video decoder (XEN_VISION_FFMPEG)"},
       {.id = "vision.links-need-urls", .keys = {"XEN_MEDIA_DOMAINS", "XEN_MEDIA_TIMEOUT"}, .when = is_not("XEN_MEDIA_URLS", "0"),
        .why = "needs images by link on"},
-      {.id = "card.tp1-only", .keys = {"XEN_CARD"}, .when = is("XEN_TP", "1"), .why = "only with TP1 (TP2 runs on cards 0 and 1)",
+      {.id = "card.tp1-or-tp2", .keys = {"XEN_CARD"}, .when = any_of({is("XEN_TP", "1"), is("XEN_TP", "2")}),
+       .why = "only with TP1 (that card) and TP2 (that card and the next)",
        .unsupported = Unsupported::refused},
       {.id = "kv-split.four-cards", .keys = {"XEN_KV_SPLIT"}, .when = is("XEN_Q38_TP", "4"),
        .why = "only with TP4 (at TP1 / TP2 each card holds whole KV heads)", .unsupported = Unsupported::refused},
-      {.id = "q38-card.tp1-only", .keys = {"XEN_Q38_CARD"}, .when = is("XEN_Q38_TP", "1"), .why = "only with TP1 (TP2 runs on cards 0 and 1, TP4 on 0-3)",
+      {.id = "q38-card.tp1-or-tp2", .keys = {"XEN_Q38_CARD"}, .custom = q38_card_read,
+       .why = "only with TP1 (that card) and TP2 (that card and the next; inkling2 takes cards 0 and 1); TP4 runs on cards 0-3",
        .unsupported = Unsupported::refused},
       {.id = "wire.two-cards", .keys = {"XEN_WIRE"}, .when = is_not("XEN_TP", "1"), .why = "TP1 has no two-card sums"},
 

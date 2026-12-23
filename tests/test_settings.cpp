@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Host-only gate for the settings catalog (src/settings): every entry unique, bound to its own serve::Options field and
 // round-tripping its default; every Options field bound or listed as a command; the descriptions' layout; listed() for
 // hidden settings; the rules (each kind holds, fires, is skipped on an unused key; every rule names catalog keys); the
@@ -253,6 +254,9 @@ void test_needs() {
   expect(unused_on("qwen38", "XEN_HOT", {}).empty(), "needs: the arch with the capability reads it");
   expect(unused_on("qwen38", "XEN_KV", {{"XEN_STUB", "1"}}) == "not used by the stub engine", "needs: the stub engine reads a few settings only");
   expect(unused_on("", "XEN_HOT", {}).empty(), "needs: the open profile reads every setting");
+  expect(unused_on("qwen35", "XEN_CARD", {{"XEN_TP", "2"}}).empty() && unused_on("qwen38", "XEN_Q38_CARD", {{"XEN_Q38_TP", "2"}}).empty() &&
+             !unused_on("qwen38", "XEN_Q38_CARD", {{"XEN_Q38_TP", "4"}}).empty() && !unused_on("inkling2", "XEN_Q38_CARD", {{"XEN_Q38_TP", "2"}}).empty(),
+         "the card setting: read at TP2 (the pair's first card) but for inkling2, not at TP4");
   const st::Values launched = st::launch_values({{"XEN_QUEUE_POLICY", "fifo"}, {"XEN_QUEUE_AGING", "99"}}, xenithium::model::arch_settings("qwen35"));
   expect(launched.at("XEN_QUEUE_AGING") == st::catalog().default_of(*st::catalog().find("XEN_QUEUE_AGING")),
          "launch_values: an unused setting is launched at its default");
@@ -315,6 +319,7 @@ void test_unsupported() {
   const st::Report nine = check_on("llama", {{"XEN_SLOTS", "9"}});
   const st::Finding *slots = finding_on(nine, "XEN_SLOTS");
   expect(slots && slots->message == "between 1 and 8", "an arch's narrower range: llama runs at most 8 slots");
+  expect(!finding_on(check_on("muse_glimmer", {{"XEN_SLOTS", "16"}}), "XEN_SLOTS"), "muse_glimmer runs 16 slots, although it takes llama's narrower ranges");
   const st::Report zero = check_on("llama", {{"XEN_SLOTS", "0"}});
   const st::Finding *slots0 = finding_on(zero, "XEN_SLOTS");
   expect(slots0 && slots0->message == "between 1 and 8", "a value off the catalog's range shows the arch's range");
@@ -410,6 +415,24 @@ void test_unread_flags() {
   expect(!finding(open, "unread.command-line"), "no model: every setting is read, no flag refused");
 }
 
+// glm53 and deepseek41 read the MoE runtime's cards (XEN_Q38_TP): their four-card launches pass the check, and
+// TP4 stays refused for the dense runtime (XEN_TP: 2 / 1).
+void test_moe_gguf_launch() {
+  for (const char *arch : {"glm53", "deepseek41"}) {
+    st::Values values = {{"XEN_Q38_TP", "4"}, {"XEN_SLOTS", "4"}, {"XEN_MOE_CPU_THREADS", "16"}};
+    if (std::string_view(arch) == "glm53") values["XEN_MTP"] = "self";
+    const std::vector<std::string> given = {"XEN_Q38_TP", "XEN_SLOTS", "XEN_MOE_CPU_THREADS"};
+    const st::Report r = st::check({.values = values, .profile = xenithium::model::arch_settings(arch), .command_line = given});
+    std::string bad;
+    for (const st::Finding &f : r.findings)
+      if (f.severity == st::Severity::error && !f.keys.empty() && values.count(f.keys.front())) bad += " " + f.headline(f.keys.front());
+    expect(bad.empty(), std::string(arch) + ": --tp 4 --slots 4 --moe-cpu-threads 16 (glm53: --mtp self) pass the check" + bad);
+  }
+  const st::Report dense = st::check({.values = {{"XEN_TP", "4"}}, .profile = xenithium::model::arch_settings("qwen35")});
+  const st::Finding *tp = finding_on(dense, "XEN_TP");
+  expect(tp && tp->severity == st::Severity::error, "qwen35: --tp 4 is refused (the dense runtime runs on one or two cards)");
+}
+
 void test_flag_spelling() {
   const st::Report r = st::check({.values = {{"XEN_STEP_ROWS", "8"}, {"XEN_SLOTS", "9"}},
                                   .profile = xenithium::model::arch_settings("qwen38"),
@@ -424,7 +447,55 @@ void test_snapshot() {
   std::stringstream ss;
   ss << f.rdbuf();
   expect(f.good() && ss.str() == st::snapshot_json(xenithium::model::arch_profiles()),
-         "tests/data/settings_catalog.json is what the catalog generates (build/xenithium-settings snapshot --write; review the diff)");
+         "tests/data/settings_catalog.json is what the catalog generates (build/blueshift-settings snapshot --write; review the diff)");
+}
+
+// The settings' part of the KV store's layout: what can change a stored byte changes the text, the rest does not, and a
+// setting nobody judged is in.
+void test_store_layout() {
+  const auto id = [](const std::string &path) { return path == "/copy/m" ? std::string("id:/m") : "id:" + path; };  // /copy/m: the same files as /m
+  const auto text = [&](st::Values v) {
+    v.try_emplace("XEN_MODEL", "/m");
+    return st::store_layout(v, id);
+  };
+  const std::string base = text({});
+  std::string same, other;
+  for (const auto &[key, value] : st::Values{{"XEN_KV", "bf16"}, {"XEN_DENSE_BYTES", "2"}, {"XEN_MODEL", "/n"}, {"XEN_DRAFTER_MODEL", "/drafter"},
+                                             {"XEN_MTP", "self"}, {"XEN_LORA_ADAPTER", "/lora"}, {"XEN_CONTEXT", "1048576"}, {"XEN_YARN_TIERS", "off"},
+                                             {"XEN_Q38_TP", "4"}, {"XEN_SEG_ROWS", "8"}, {"XEN_PREFILL_MOE", "w4a8"}, {"XEN_PREFILL_SHORT", "0"},
+                                             {"XEN_PREFIX_LIVE", "1"}, {"XEN_W8_PF_A8", "off"}, {"XEN_PF_ONEDNN", "1"}})
+    if (text({{key, value}}) == base) same += key + " ";
+  for (const auto &[key, value] : st::Values{{"XEN_PORT", "9000"}, {"XEN_SLOTS", "16"}, {"XEN_KV_POOL_TOKENS", "524288"}, {"XEN_HOT", "10000"},
+                                             {"XEN_Q38_CARD", "1"}, {"XEN_KV_LEND", "off"}, {"XEN_KV_ADMIT", "pool"}, {"XEN_KV_STORE_DIR", "/kv"},
+                                             {"XEN_PREFIX_CACHE_GIB", "16"}, {"XEN_LOOKUP", "0"}, {"XEN_TEMPERATURE", "0.7"}, {"XEN_SERVED_NAME", "x"},
+                                             {"XEN_PF_LOG", "1"}, {"XEN_MODEL", "/copy/m"}})
+    if (text({{key, value}}) != base) other += key + " ";
+  expect(same.empty(), "store layout: a setting that can change a stored byte changes the text (not: " + same + ")");
+  expect(other.empty(), "store layout: ports, slots, pool sizes and the like do not (but: " + other + ")");
+  expect(text({{"XEN_DRAFTER_MODEL", "/a"}}) != text({{"XEN_DRAFTER_MODEL", "/b"}}), "store layout: another drafter is another text");
+  const std::string token = "not-for-the-disk";
+  const std::string hashed = text({{"XEN_ADMIN_TOKEN", token}, {"XEN_API_KEYS_FILE", token}, {"XEN_PROMPT_STREAM_PASS", token}});  // PASS: a secret's name
+  expect(!has(hashed, token) && hashed != base, "store layout: a value under a secret's name is never in the text itself");
+  std::string lines;
+  for (const st::Setting &s : st::catalog().all())
+    if (s.path == st::PathRole::none && has("\n" + text(st::catalog().defaults()), "\n" + std::string(s.id()) + "=")) lines += std::string(s.id()) + " ";
+  expect(lines.empty() && has(text({{"XEN_MODEL", st::catalog().default_of(*st::catalog().find("XEN_MODEL"))}}), "XEN_MODEL=id:"),
+         "store layout: a setting at its default has no line, so a new one keeps the stored caches; a file always has one (but: " + lines + ")");
+  const std::string now = st::snapshot_json(xenithium::model::arch_profiles());
+  const auto was = [&](const std::string &key, std::string snapshot) {  // the snapshot of a build where key had another default
+    const size_t at = snapshot.find("\"default\":\"", snapshot.find("{\"key\":\"" + key + "\"")) + 11;
+    return snapshot.insert(at, "9");
+  };
+  std::string older = now;
+  const std::string version = "\"kv_store_version\": ";
+  older.replace(older.find(version), version.size(), version + "9");
+  expect(st::stored_default_changes(now).empty() && st::stored_default_changes(was("XEN_SEG_ROWS", now)) == std::vector<std::string>{"XEN_SEG_ROWS"} &&
+             st::stored_default_changes(was("XEN_PORT", now)).empty() && st::stored_default_changes(was("XEN_SEG_ROWS", older)).empty(),
+         "store layout: a changed default that stored caches depend on needs another kKvStoreVersion");
+  std::string out;
+  for (const st::Setting &s : st::catalog().all())
+    if (s.output != st::Output::same && !has("\n" + text({{std::string(s.id()), "x"}}), "\n" + std::string(s.id()) + "=")) out += std::string(s.id()) + " ";
+  expect(out.empty(), "store layout: every setting that the catalog marks as changing the output is in (not: " + out + ")");
 }
 
 void test_docs() {
@@ -434,7 +505,7 @@ void test_docs() {
   std::string error;
   const auto updated = st::docs_update(ss.str(), xenithium::model::arch_profiles(), error);
   expect(f.good() && updated && *updated == ss.str(),
-         "docs/server-env.md's tables are what the catalog generates (build/xenithium-settings docs --write; review the diff)" +
+         "docs/server-env.md's tables are what the catalog generates (build/blueshift-settings docs --write; review the diff)" +
              (error.empty() ? std::string() : ": " + error));
 }
 
@@ -442,9 +513,11 @@ void test_docs() {
 
 // Variables the engine reads that belong to a tool, not to the server's settings.
 constexpr std::string_view kToolVariables[] = {
-    "XEN_BENCH_RUNS",  // xenithium-bench's runs folder (the launcher shows them)
-    // the web console's access (xenithium-launch --web; docs/launcher.md, "Web console")
+    "XEN_BENCH_RUNS",  // blueshift-bench's runs folder (the launcher shows them)
+    // the web console's access (blueshift-launch --web; docs/launcher.md, "Web console")
     "XEN_CONSOLE_TOKEN", "XEN_CONSOLE_AUTH", "XEN_CONSOLE_HOSTS"};
+// Test hooks of the GPU tests, not settings: read only when a test sets them.
+constexpr std::string_view kTestHooks[] = {"XEN_GLM_TEST_POOL_STALL_FILE", "XEN_DS_TEST_POOL_STALL_FILE", "XEN_GLM_TEST_DRAFT"};
 // A floor that fails when the scan stops matching the reads (a renamed helper): the engine read 45 names at the
 // catalog's introduction, some of them only through a name held in a variable.
 constexpr std::size_t kSwitchNamesReadAtLeast = 40;
@@ -511,6 +584,7 @@ void test_env_reads() {
   for (const EnvRead &r : reads) {
     names.insert(r.name);
     if (std::ranges::find(kToolVariables, r.name) != std::end(kToolVariables)) continue;
+    if (std::ranges::find(kTestHooks, r.name) != std::end(kTestHooks)) continue;
     const st::Setting *s = st::catalog().find(r.name);
     if (!s) {
       unknown += r.name + " (" + r.where + ") ";
@@ -677,8 +751,10 @@ int main() {
   test_unsupported();
   test_tp_split();
   test_unread_flags();
+  test_moe_gguf_launch();
   test_flag_spelling();
   test_snapshot();
+  test_store_layout();
   test_docs();
   test_env_reads();
   test_env_file();

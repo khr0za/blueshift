@@ -1,5 +1,6 @@
-// xenithium-probe model35: the whole qwen35 model on both cards, one load for every run.
-// xenithium-probe model35 --model DIR [--tp 1|2] [--ppl a.bin,b.bin] [--rows 1,4] [--generate N] [--at P] [--context N]
+// Changed by khr0za.
+// blueshift-probe model35: the whole qwen35 model on both cards, one load for every run.
+// blueshift-probe model35 --model DIR [--tp 1|2] [--ppl a.bin,b.bin] [--rows 1,4] [--generate N] [--at P] [--context N]
 // [--kv-bytes 1|2] [--lp-out DIR] [--lp-ref F,F] [--pf-chunk N]
 // [--pf-slices 0|1] [--pf-attn-slices 0|1] [--pf-attn 0|1|2|3] [--pf-p-lo 0|1] [--pf-w4dq 0|1] [--pf-split 0|1] [--pf-ab CASES] [--pf-reps N] [--pf-lens N,N]
 // --ppl teacher-forced perplexity on token files (int32 n_chunks, then per chunk int32 length + ids: the
@@ -28,10 +29,10 @@
 // --lp-ab "name:key=v...." the --ppl section once per case on one load, dumps in --lp-out/name; keys
 // are the --step-opts keys and the --pf-ab keys, each case starting from the command line's options.
 // --lp-out DIR per --ppl file and row count, the top-32 log-probs of every scored row as an XLP1 dump
-// (DIR/<set>.rowsR.xlp, the `probe model --lp-out` format), for `xenithium-kl compare` or a later --lp-ref.
+// (DIR/<set>.rowsR.xlp, the `probe model --lp-out` format), for `blueshift-kl compare` or a later --lp-ref.
 // --kv-pool N one KV pool of N tokens shared by the slots (0 = fixed per slot, -1 = auto from the free
 // VRAM); --kv-scramble 1 hands its pages out shuffled: every gate above must give the same bits.
-// --lp-ref F.. reference dumps (`xenithium-kl dump, or an --lp-out of this probe), one per --ppl file in order:
+// --lp-ref F.. reference dumps (`blueshift-kl dump, or an --lp-out of this probe), one per --ppl file in order:
 // KL(ref || this) per position bucket on the reference's top k + a tail bucket, exact on this side
 // (the full bf16 logits row), plus each engine's ppl and top-1 agreement.
 #include <algorithm>
@@ -56,6 +57,7 @@
 #include "xenithium/arch/qwen35/model.hpp"
 #include "xenithium/eval/logprobs.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"  // w4a16_pf_set_a8_shape (--pf-ab key a8s)
+#include "xenithium/kernels/gemm/w8g32.hpp"  // w8g32_pf_set_a8 (--pf-ab key wa8)
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/config.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -663,7 +665,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
         check(ev::write_lp(path, dump, &err), "log-probs (top " + std::to_string(kLpK) + ") -> " + path + (err.empty() ? "" : ": " + err));
       }
       if (want_kl)
-        std::printf("KL(reference || xenithium) %s rows %s, ref top %d + tail bucket (a lower bound on the full-vocab KL); "
+        std::printf("KL(reference || blueshift) %s rows %s, ref top %d + tail bucket (a lower bound on the full-vocab KL); "
                     "ppl columns use each engine's own last-row target\n%s",
                     files[si].c_str(), rl(R).c_str(), refs[si].k, kls.table().c_str());
     }
@@ -688,6 +690,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
   struct PfCase {
     std::string name;
     q35::ModelOptions o;
+    xenithium::kernels::W8PfA8 wa8 = xenithium::kernels::w8g32_pf_a8();  // key wa8: XEN_W8_PF_A8 for the case (0 off, 2 group)
     int a8s = -1;  // key a8s: the W4A8 GEMM shape (w4a16_pf_set_a8_shape: -1 by m, 0 = 32 x 2, 5 = 24 x 4 HALF...)
   };
   std::vector<PfCase> pf_cases;
@@ -708,6 +711,10 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
           const std::string key = t.substr(0, eq);
           if (key == "a8s") {  // a kernel-wide bench setting, set before each of the case's calls
             c.a8s = std::stoi(t.substr(eq + 1));
+            continue;
+          }
+          if (key == "wa8") {
+            c.wa8 = static_cast<xenithium::kernels::W8PfA8>(std::stoi(t.substr(eq + 1)));
             continue;
           }
 
@@ -781,7 +788,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
               std::to_string(calls) + " idle calls)");
     const double t_again = run(d2);
     check(a == b && a == c2 && a == d2 && !a.empty(), "KV lending: the prompt's last-slice logits are the same bits filled / kept / given back / lent again");
-    std::printf("KV lending, %d-token prefill (native xenithium, %s): filling %.1f ms, kept %.1f ms, given back (per-call repack) %.1f ms, lent again %.1f ms\n", len,
+    std::printf("KV lending, %d-token prefill (native blueshift, %s): filling %.1f ms, kept %.1f ms, given back (per-call repack) %.1f ms, lent again %.1f ms\n", len,
                 m.cards() == 1 ? "one B70" : "two B70s", t_fill, t_kept, t_repack, t_again);
     check(m.wire_errors() == 0, "KV lending: no mailbox timeout");
   }
@@ -805,7 +812,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
           const size_t eq = t.find('=');
           if (eq == std::string::npos) continue;
           const std::string key = t.substr(0, eq);
-          if (key == "a8s") continue;  // set per case below
+          if (key == "a8s" || key == "wa8") continue;  // set per case below
           if (!pf_key(key, t.substr(eq + 1), c.o)) {
             std::fprintf(stderr, "model35: --pf-ab key %s unknown\n", key.c_str());
             return 2;
@@ -831,13 +838,14 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
         for (size_t ci = 0; ci < cases.size(); ++ci) {
           m.set_prefill_options(cases[ci].o);
           xenithium::kernels::w4a16_pf_set_a8_shape(pf_cases[ci].a8s);
+          xenithium::kernels::w8g32_pf_set_a8(pf_cases[ci].wa8);
           m.reset();
           const auto ts = std::chrono::steady_clock::now();
           m.prefill(tk.data(), len);
           ms[ci].push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
           if (rep == 0) m.logits(last, lgs[ci]);
         }
-      std::printf("prefill A/B %s chunk 0 (%d tokens), %d rounds (native xenithium, %s), last-slice logits vs case 0:\n", files[si].c_str(), len,
+      std::printf("prefill A/B %s chunk 0 (%d tokens), %d rounds (native blueshift, %s), last-slice logits vs case 0:\n", files[si].c_str(), len,
                   std::max(1, pf_reps), m.cards() == 1 ? "one B70" : "two B70s");
       std::printf("  %-28s %10s %9s %8s %9s %10s %10s\n", "case", "median ms", "tok/s", "vs 0 %", "bits", "max |d|", "KL last");
       for (size_t ci = 0; ci < cases.size(); ++ci) {
@@ -864,6 +872,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
         for (size_t ci = 0; ci < cases.size(); ++ci) {
           m.set_prefill_options(cases[ci].o);
           xenithium::kernels::w4a16_pf_set_a8_shape(pf_cases[ci].a8s);
+          xenithium::kernels::w8g32_pf_set_a8(pf_cases[ci].wa8);
           m.set_profile(true);
           m.reset();
           m.prefill(tk.data(), len);
@@ -872,6 +881,21 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
           std::printf("  %s profiled (synced per stage) %.1f ms: embed %.1f norms %.1f GDN %.1f attention %.1f MLP %.1f head %.1f ms\n", cases[ci].name.c_str(),
                       pp.total, pp.embed, pp.norms, pp.gdn, pp.attn, pp.mlp, pp.head);
           print_pf_parts(pp);
+          if (m.cards() != 2) continue;
+          q35::ModelOptions so = cases[ci].o;  // the same call with nothing synced, cut at the two-card waits
+          so.prefill_sections = true;
+          m.set_prefill_options(so);
+          m.reset();
+          m.prefill(tk.data(), len);
+          const auto &ps = m.pf_profile();
+          for (int c = 0; c < 2; ++c) {
+            double sum = 0;
+            for (double v : ps.sections[c]) sum += v;
+            const double *a = ps.sections[c], *b = a + q35::PfProfile::kSections / 2;
+            std::printf("    sections card %d, not synced, %.1f of %.1f ms: attention own %.1f wait %.1f peer %.1f rest %.1f wait %.1f sum %.1f | MLP own %.1f wait %.1f "
+                        "peer %.1f rest %.1f wait %.1f sum %.1f | MLP copies %.1f\n", c, sum, ps.total, a[0], a[1], a[2], a[3], a[4], a[5], b[0], b[1], b[2], b[3], b[4],
+                        b[5], ps.sent[c]);
+          }
         }
     }
     m.set_prefill_options(keep);
@@ -929,7 +953,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
           m.prefill(tk.data(), pf_calls[ri]);
           if (rep > 0) ms[ci][ri].push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - ts).count());
         }
-    std::printf("\nprefill calls at position %lld -> %lld (native xenithium, %s), wall ms per call, median of %d:\n", static_cast<long long>(p0),
+    std::printf("\nprefill calls at position %lld -> %lld (native blueshift, %s), wall ms per call, median of %d:\n", static_cast<long long>(p0),
                 static_cast<long long>(m.position(0)), m.cards() == 1 ? "one B70" : "two B70s", reps);
     std::printf("  | rows |");
     for (const auto &c : pf_cases) std::printf(" %s |", c.name.c_str());
@@ -1275,7 +1299,7 @@ int cmd_model35(const std::string &model, const std::string &ppl, const std::str
     const auto tf = std::chrono::steady_clock::now();
     for (int sl = 0; sl < m.slots(); ++sl) start_prompt(m, sl, fill);
     m.use_slot(0);
-    std::printf("\nstep A/B: %d slot(s) prefilled to position %lld in %.1f s (native xenithium, %s)\n", m.slots(), static_cast<long long>(at),
+    std::printf("\nstep A/B: %d slot(s) prefilled to position %lld in %.1f s (native blueshift, %s)\n", m.slots(), static_cast<long long>(at),
                 std::chrono::duration<double>(std::chrono::steady_clock::now() - tf).count(), m.cards() == 1 ? "one B70" : "two B70s");
     const int N = generate > 0 ? generate : 32;
     size_t cur = 0;

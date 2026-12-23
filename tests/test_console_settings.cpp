@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Host-only gate for the web console's settings and presets modules (tools/launch/web): the catalogue's shape, the
 // settings files with versions, undo and change events, refused values, the memory plan with variants (a start script
 // that prints fixed plans: no server binary, no card), the presets (shipped ones read only, save, rename, hide, import,
@@ -163,7 +164,7 @@ case "$slots" in
      echo '--slots 3: refused by this test' >&2
      echo 'server: warning: --media-urls: needs image input on (the value is not used)' >&2
      exit 2 ;;
-  5) echo 'start-server: build/xenithium-server missing; run scripts/build-host.sh xenithium-server' >&2; exit 1 ;;
+  5) echo 'start-server: build/blueshift-server missing; run scripts/build-host.sh blueshift-server' >&2; exit 1 ;;
   1) cat plan-tight.json ;;
   *) cat plan-fits.json ;;
 esac
@@ -242,9 +243,9 @@ void test_catalogue(const Rig &rig, int port) {
   const json::Value *mtp = setting_in(cat, "XEN_MTP");
   const std::string found_mtp = (rig.dir / "models/q38-mtp-int4").string();
   const json::Value *mtp_values = mtp ? mtp->get_array("values") : nullptr;
-  expect(mtp && bool_at(*mtp, "folder_list") == true && mtp_values && mtp_values->arr.size() == 3 && mtp_values->arr[0].str.empty() &&
-             mtp_values->arr[1].str == "self" && mtp_values->arr[2].str == found_mtp,
-         "catalogue: the MTP drafter setting lists none, the model's own layer, and each MTP folder found");
+  expect(mtp && bool_at(*mtp, "folder_list") == true && mtp_values && mtp_values->arr.size() == 6 && mtp_values->arr[0].str.empty() &&
+             mtp_values->arr[1].str == "self" && mtp_values->arr[2].str == "dspark" && mtp_values->arr[5].str == found_mtp,
+         "catalogue: the MTP drafter setting lists none, the model's own layer, inkling2's DSpark words, and each MTP folder found");
   const json::Value *slots_again = setting_in(cat, "XEN_SLOTS");
   expect(slots_again && bool_at(*slots_again, "folder_list") == false, "catalogue: other settings do not list folders");
   expect(fetch(port, "GET", "/api/catalogue").status == status::kOk, "catalogue: without a model, every setting");
@@ -446,7 +447,7 @@ void test_plan(int port) {
              string_at(refused_problems->arr[0], "text") == "Will not load: --slots 3: refused by this test",
          "plan: values the server refuses -> 200, a plan that does not load, the reason naming the setting by its flag");
   const Reply failed = fetch(port, "POST", "/api/plan", json::dump(jobj({{"model_id", jstr("q38")}, {"values", object_of({{"XEN_SLOTS", "5"}})}})));
-  expect(failed.status == status::kUnavailable && failed.error_code() == "plan_unavailable" && failed.error_message().find("build/xenithium-server missing") != std::string::npos,
+  expect(failed.status == status::kUnavailable && failed.error_code() == "plan_unavailable" && failed.error_message().find("build/blueshift-server missing") != std::string::npos,
          "plan: a plan that cannot run at all -> 503 saying why");
   expect(fetch(port, "POST", "/api/plan", json::dump(jobj({{"model_id", jstr("q38")}, {"values", object_of({{"XEN_NOPE", "1"}})}}))).status == status::kBadRequest,
          "plan: an unknown key -> 400");
@@ -472,8 +473,8 @@ void test_plan_reasons(const Console &c) {
   expect(plan_error_of(refused) == "--kv int8-v4h: one of int8, bf16, int8-v4", "plan reason: the error line, not the warning after it nor the note before it");
   const RunResult failed{.status = 1, .timed_out = false, .out = {}, .err = "server: model.safetensors: no .safetensors files\n"};
   expect(plan_error_of(failed) == "model.safetensors: no .safetensors files", "plan reason: a server failure without its \"server: \" prefix");
-  const RunResult no_binary{.status = 1, .timed_out = false, .out = {}, .err = "start-server: build/xenithium-server missing; run scripts/build-host.sh xenithium-server\n"};
-  expect(plan_error_of(no_binary).starts_with("start-server: build/xenithium-server missing"), "plan reason: the script's own refusal when nothing else was printed");
+  const RunResult no_binary{.status = 1, .timed_out = false, .out = {}, .err = "start-server: build/blueshift-server missing; run scripts/build-host.sh blueshift-server\n"};
+  expect(plan_error_of(no_binary).starts_with("start-server: build/blueshift-server missing"), "plan reason: the script's own refusal when nothing else was printed");
   const RunResult slow{.status = -1, .timed_out = true, .out = {}, .err = "start-server: per-model settings from models/swift.env\n"};
   expect(plan_error_of(slow).starts_with("the memory plan timed out after"), "plan reason: a timeout says so, not the note before it");
 

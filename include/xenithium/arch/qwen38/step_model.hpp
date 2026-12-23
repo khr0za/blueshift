@@ -1,9 +1,11 @@
+// Changed by khr0za.
 // core:StepModel over the qwen38 Model: the serving engine's view of the model.
 // Decode steps are one row per sequence (step_batch with 1-row segments); prefill runs on the
 // slot's many-row path in ModelOptions::prefill_chunk pieces.
 #pragma once
 
 #include <algorithm>
+#include <functional>
 #include <optional>
 #include <string>
 #include <vector>
@@ -67,6 +69,13 @@ class StepModelAdapter final : public core::StepModel {
   void prefill_begin(int slot, const int32_t *tokens, int n, int32_t next) override;
   bool prefill_advance(int layers) override { return m_.prefill_advance(layers); }
   void prefill_abort() override { m_.prefill_abort(); }
+  // One call for several waiting prompts (Model::prefill_begin of segments).
+  int prefill_merge_max() const override { return m_.prefill_merge_max(); }
+  int prefill_merge_rows() const override { return m_.prefill_merge_rows(); }
+  int prefill_merge_pad() const override { return Model::kPfMergeAlign; }
+  bool prefill_mergeable(int slot, const int32_t *tokens, int n) const override { return m_.prefill_mergeable(slot, tokens, n); }
+  void prefill_begin_many(const std::vector<PrefillSeg> &segs) override;
+  void prefill_result(int slot) override;
   // a prompt's images encoded ahead of its calls (the model's image store), in parts while others decode
   bool prefill_inputs_begin(int slot, const int32_t *tokens, int n) override;
   bool prefill_inputs_advance(double budget_ms) override;
@@ -183,6 +192,10 @@ class StepModelAdapter final : public core::StepModel {
   // DFlash draft trees (ModelOptions::dflash_tree; the QSA / PLE / GDN tree rows verify them at any context: the
   // selection runs per row)
   std::vector<int> draft_parents(int slot) const override { return m_.draft_parents(slot); }
+  // The verify takes trees of 1..8 rows in depth-first preorder (Model::verify_batch), as the drafter gives them. The
+  // engine's own trees (SuffixDrafter::propose_tree, fuse_beam_tree) go best first and deeper: none for this model, its
+  // suffix drafts verify as chains.
+  bool supports_native_tree() const override { return false; }
   void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) override { m_.set_draft_noise(slot, key, pos, inv_t); }
   void verify(const std::vector<SpecSeg> &segs) override;
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override;
@@ -223,6 +236,32 @@ class StepModelAdapter final : public core::StepModel {
   // Prefill calls that start and end at multiples of 64 with 64+ rows compute every row as a cold prefill does (gated
   // by probe prefix part 0); a call under 64 rows does not.
   int snap_align() const override { return 64; }
+  // The KV store (core/kv_store.hpp).
+  int64_t kv_full_speed_tokens() const override { return m_.kv_shared() ? m_.kv_full_speed_tokens() : 0; }
+  std::optional<StoreShape> store_shape() const override {
+    StoreShape s{.layout = m_.store_layout(), .page_bytes = {}, .state_bytes = {}, .meta_bytes = m_.snap_meta_bytes()};
+    for (int c = 0; c < m_.cards(); ++c) {
+      size_t page = 0;
+      for (const kernels::KvPageBuf &b : m_.kv_page_bufs(c)) page += b.page_bytes;
+      s.page_bytes.push_back(page);
+      s.state_bytes.push_back(m_.snap_bytes(c));
+    }
+    return s;
+  }
+  std::vector<StoreRun> store_runs(int card, int slot, int page0, int n) const override {
+    std::vector<StoreRun> v;
+    for (const kernels::KvPageBuf &b : m_.kv_page_bufs(card)) model::add_page_runs(v, b.base, b.page_bytes, m_.kv_pages(), slot, page0, n);
+    return v;
+  }
+  std::function<void()> store_fence(int slot) override {
+    (void)slot;
+    return m_.side_copy().fence();
+  }
+  void store_read(int card, const std::vector<StoreRun> &from, char *to) override { m_.side_copy().read(card, from, to); }
+  void store_write(int card, const std::vector<StoreRun> &to, const char *from) override { m_.side_copy().write(card, to, from); }
+  StoreState store_state(int id) override { return m_.snap_bytes_of(id); }
+  StoreState store_state_new() override { return m_.snap_new(); }
+  void store_state_meta(int id, const std::string &meta) override { m_.snap_set_meta(id, meta); }
   int rope_tiers() const override { return m_.rope_tiers(); }  // ModelOptions::yarn_tiers
   int64_t rope_tier_limit(int t) const override { return m_.rope_tier_limit(t); }
   void set_rope_tier(int slot, int t) override { m_.set_rope_tier(slot, t); }

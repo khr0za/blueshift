@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the console's client of the running engine (engine_client.hpp).
 #include "engine_client.hpp"
 
@@ -59,7 +60,7 @@ void EngineClient::note_answer(TokenRefusal &refusal, const EngineEndpoint &e, i
   if (refusal.server && same_server(*refusal.server, e)) return;
   refusal.server = e;
   std::fprintf(stderr,
-               "xenithium-launch: the server on port %d (pid %d) refused the console's admin token: it was started with another one. "
+               "blueshift-launch: the server on port %d (pid %d) refused the console's admin token: it was started with another one. "
                "The console calls it without a token until another server runs.\n",
                e.port, e.pid);
 }

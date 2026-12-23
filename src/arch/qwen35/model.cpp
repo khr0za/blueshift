@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include <array>
 #include "xenithium/arch/qwen35/model.hpp"
 #include "xenithium/arch/qwen35/trained_qsa_device.hpp"
@@ -24,11 +25,14 @@
 
 #include "xenithium/arch/flint/arch.hpp"
 #include "xenithium/arch/flint/moe.hpp"
+#include "xenithium/arch/muse_glimmer/arch.hpp"
 #include "xenithium/arch/llama/arch.hpp"
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/linear_attention/gdn_rows.hpp"
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
+#include "xenithium/kernels/gemm/pf_dense.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
+#include "xenithium/kernels/gemm/w8g32.hpp"
 #include "xenithium/kernels/linear_attention/gdn_scan.hpp"
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/attention/kv_copy.hpp"
@@ -49,6 +53,7 @@ namespace k = kernels;
 
 struct Model::Card {
   std::vector<const bf16 *> in_norm, post_norm;  // [layer]
+  std::vector<const bf16 *> mix_out_norm, mlp_out_norm;  // [layer] arch muse_glimmer (Model::out_norm)
   std::vector<k::GdnState> gdn;                  // [layer] (GDN layers)
   std::vector<k::GqaCache> kv;                   // [layer] (attention layers)
   k::GdnScratch gsc;
@@ -88,8 +93,6 @@ struct Model::Card {
 namespace {
 constexpr int kRecInts = k::kSegs16 * k::kSegRec;  // one step's segment records
 constexpr int kMtpPasses = Model::kMtpDepthMax + 1;  // pass 1 + up to kMtpDepthMax chained passes
-// arch flint: the ring pages a snapshot keeps per sliding layer, >= (window 513 - 1) / 64 + 2
-constexpr int kRingSnapPages = 10;
 // A prefill chunk buffer holds 4 rows past the chunk: the decode kernels of a short last slice read and write 4 rows.
 constexpr int kPfPadRows = 4;
 // A chunk's own rope rows are allocated with one page past them.
@@ -132,14 +135,17 @@ double ev_us(const sycl::event &e) {
 // (kernels::moe_aff_rows) and the fa attention body with the window, the KV ring and the sinks (prefill_attn 0 = the
 // decode attention per 64-row batch); int8 q.k as hi + lo codes with P hi only (qk 1 -> 2), no W4A8 (the checkpoint is
 // affine W4A16). Applied over whatever the caller asked; prefill_slices stays the caller's (the bit-identical scaffold).
-ModelOptions arch_options(ModelOptions o, bool llama, bool flint) {
+// Arch muse_glimmer takes the same (its Linears are dense: no W4 GEMM runs).
+// A BF16 checkpoint (Config::w_dense) has no int4 matrix: no W4A8, whose norms may leave the bf16 xn unwritten.
+ModelOptions arch_options(ModelOptions o, bool llama, bool windowed, bool w_dense) {
+  if (w_dense) o.prefill_w4_a8 = false;
   if (llama) {
     if (o.prefill_attn != k::kGqaAttnBatch) o.prefill_attn = k::kGqaAttnFa;
     if (o.prefill_attn_qk == 1) o.prefill_attn_qk = 2;
     if (o.prefill_attn_qk == 2) o.prefill_attn_p_lo = false;  // qk 2 runs with P hi only (gqa_attn_fa)
     o.prefill_w4_a8 = false;
   }
-  if (flint) {
+  if (windowed) {
     if (o.prefill_attn != k::kGqaAttnBatch) o.prefill_attn = k::kGqaAttnFa;
     if (o.prefill_attn_qk == 1) o.prefill_attn_qk = 2;  // int8 q.k as hi + lo codes only (as llama)
     if (o.prefill_attn_qk == 2 && o.kv == k::QsaKv::bf16) o.prefill_attn_qk = 0;
@@ -149,9 +155,22 @@ ModelOptions arch_options(ModelOptions o, bool llama, bool flint) {
   return o;
 }
 
-void Model::apply_arch_options(bool llama, bool flint) {
-  opt_ = arch_options(opt_, llama, flint);
-  if (llama || flint) k::w4a16_pf_set_a8(false);  // (process-wide)
+void Model::apply_arch_options() {
+  opt_ = arch_options(opt_, cfg_.llama(), cfg_.windowed(), cfg_.w_dense);
+  if (cfg_.llama() || cfg_.windowed() || cfg_.w_dense) k::w4a16_pf_set_a8(false);  // (process-wide)
+}
+
+// The many-row q|k|v and q|k|v|z projections of a layer into fp32 rows (sc.qkv_ready / qkvz_ready): the int4 or the
+// dense matrix.
+static void pf_project(sycl::queue &q, int rows, const k::gqa_bf16 *x, int H, const k::GqaWeights &w, float *y) {
+  const int n = w.qkv_n();
+  if (w.dense()) k::pf_dense(q, rows, w.qkv_d, x, H, k::PfOut{.f32 = y, .ld = n});
+  else k::w4a16_gemm_pf(q, rows, x, H, w.qkv.w, w.qkv.scales, y, n, n, w.qkv.k);
+}
+static void pf_project(sycl::queue &q, int rows, const k::gdn_bf16 *x, int H, const k::GdnWeights &w, float *y) {
+  const int n = w.qkvz.n;
+  if (!w.qkvz4.w) k::pf_dense(q, rows, w.qkvz, x, H, k::PfOut{.f32 = y, .ld = n});
+  else k::w4a16_gemm_pf(q, rows, x, H, w.qkvz4.w, w.qkvz4.scales, y, n, w.qkvz4.n, H);
 }
 
 // The W4A8 body that auto picks: on one card (no two-card sums, so no sends hide the consumer GEMMs) the direct body;
@@ -172,7 +191,9 @@ bool draft_rows_w4(const ModelOptions &opt) { return opt.draft_head < 0 ? opt.he
 std::vector<model::DenseSpec> dense_plan_of(const model::Checkpoint &ck, const model::Arch &arch, const ModelOptions &opt) {
   if (opt.mlp_columns.cards < 1)
     throw std::invalid_argument("qwen35 model: dense_plan_of needs the MLP's columns per card (ModelOptions::mlp_columns: mlp_columns_of for the load's cards)");
-  auto plan = arch.dense_plan(ck, model::DeployParams{});
+  model::DeployParams deploy;
+  deploy.dense_bytes = opt.dense_bytes;
+  auto plan = arch.dense_plan(ck, deploy);
   stamp_mlp_columns(plan, opt.mlp_columns);
   if (!opt.head_w4) return plan;
   std::vector<model::DenseSpec> extra;
@@ -227,12 +248,12 @@ int segment_rows_of(const ModelOptions &opt) {
 int ring_rows_of(const Config &cfg, const ModelOptions &opt, int rows_cap) {
   // a step writes up to rows_cap rows of a sequence into a ring, a many-row prefill chunk prefill_chunk rows (its
   // attention reads the window before the chunk after the chunk's rows are written)
-  return cfg.flint && !opt.prefill_slices ? std::max(rows_cap, opt.prefill_chunk) : rows_cap;
+  return cfg.windowed() && !opt.prefill_slices ? std::max(rows_cap, opt.prefill_chunk) : rows_cap;
 }
 
 int prefill_chunk_rows(const ModelOptions &opt) { return opt.prefill_chunk_run > 0 ? opt.prefill_chunk_run : opt.prefill_chunk; }
 
-k::QsaYarn rope_yarn_of(const Config &cfg, int64_t capacity) { return cfg.flint ? k::QsaYarn{} : k::qsa_yarn_for(capacity, cfg.max_positions); }
+k::QsaYarn rope_yarn_of(const Config &cfg, int64_t capacity) { return cfg.windowed() ? k::QsaYarn{} : k::qsa_yarn_for(capacity, cfg.max_positions); }
 
 std::vector<int64_t> rope_tier_positions(const Config &cfg, const ModelOptions &opt) {
   const int64_t capacity = slot_capacity(opt);
@@ -264,11 +285,11 @@ MtpOptions mtp_options_of(const ModelOptions &opt, bool eight_rows) {
           .prefill_rows = opt.prefill_chunk};  // TP1: the fc's concatenated input rows
 }
 
-std::optional<MlpRowsSetup> mlp_rows_setup(const ModelOptions &opt, int cards) {
+std::optional<MlpRowsSetup> mlp_rows_setup(const Config &cfg, const ModelOptions &opt, int cards) {
   if (opt.prefill_slices) return std::nullopt;
   // h in the cards' stage arenas, the reduce on the mixers' wire (TP2); an adapter's gate / up deltas take the unfused
-  // gate | up at every prompt call, so its fp32 rows are allocated at the load
-  return MlpRowsSetup{.lent_h = true, .lent_wire = cards > 1, .gate_up = !opt.lora_dir.empty()};
+  // gate | up at every prompt call, as dense weights do, so its fp32 rows are allocated at the load
+  return MlpRowsSetup{.lent_h = true, .lent_wire = cards > 1, .gate_up = !opt.lora_dir.empty() || cfg.w_dense};
 }
 
 int prefill_a8_max_k(const Config &cfg) { return std::max(cfg.hidden, cfg.inter); }
@@ -424,7 +445,7 @@ size_t ring_snapshot_bytes(const AttnSet &attn, int ring_rows, int card) {
   const k::GqaShape as = attn.shape_of(card);
   size_t b = 0;
   for (int l : attn.layers)
-    if (attn.ring_pages(l, ring_rows) > 0) b += kRingSnapPages * k::gqa_page_total_bytes(as);
+    if (attn.ring_pages(l, ring_rows) > 0) b += static_cast<size_t>(attn.ring_snap_pages()) * k::gqa_page_total_bytes(as);
   return b;
 }
 
@@ -482,16 +503,25 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   const auto arch = model::open_arch(mc);
   // arch llama (Nanbeige4.3): the same dense decoder with Llama semantics (Config flags: every layer full attention,
   // head_dim 128 without gate or q / k norms, plain RMSNorm, int4 g32 with zero points)
-  const bool llama = arch->id() == "llama", flint = arch->id() == "flint";
-  if (arch->id() != "qwen35" && !llama && !flint) throw std::runtime_error("qwen35 model: " + dir + " is arch " + std::string(arch->id()));
-  cfg_ = llama ? arch::llama::parse_config(mc) : flint ? arch::flint::runtime_config(mc) : Config::parse(mc);
+  // arch muse_glimmer (Muse Glimmer 1.5): Config::muse
+  const bool llama = arch->id() == "llama", flint = arch->id() == "flint", muse = arch->id() == "muse_glimmer";
+  if (arch->id() != "qwen35" && !llama && !flint && !muse) throw std::runtime_error("qwen35 model: " + dir + " is arch " + std::string(arch->id()));
+  cfg_ = llama ? arch::llama::parse_config(mc) : flint ? arch::flint::runtime_config(mc) : muse ? arch::muse_glimmer::runtime_config(mc) : Config::parse(mc);
   // arch flint takes a DFlash 2 drafter (Flint-DFlash2); neither arch has an MTP layer
   if (llama && (opt.mtp || !opt.dflash_dir.empty())) throw std::invalid_argument("qwen35 model: arch llama has no drafter");
   if (flint && loads_mtp(opt))
     throw std::invalid_argument("qwen35 model: arch flint has no MTP layer (its drafter is a DFlash 2 checkpoint, mtp_from 0)");
   if (flint && opt.dflash_tree > 0)  // the tree verify needs the GDN tree core's scratch and a KV move the rings lack
     throw std::invalid_argument("qwen35 model: arch flint drafts chains (draft trees: dflash_tree 0)");
-  apply_arch_options(llama, flint);
+  if (muse && (loads_mtp(opt) || opt.dflash_tree > 0))  // no MTP layer, and the rings lack the tree verify's KV move
+    throw std::invalid_argument("qwen35 model: arch muse_glimmer drafts chains from a DFlash 2 checkpoint (mtp / mtp_from 0, dflash_tree 0)");
+  if (muse && !opt.lora_dir.empty()) throw std::invalid_argument("qwen35 model: arch muse_glimmer takes no adapter (its Linears are dense)");
+  if (!muse && cfg_.w_dense && !opt.lora_dir.empty())
+    throw std::invalid_argument("qwen35 model: a BF16 checkpoint takes no adapter (the adapter paths run on the int4 Linears)");
+  if (opt.dense_bytes != 1 && opt.dense_bytes != 2) throw std::invalid_argument("qwen35 model: dense_bytes 1 or 2");
+  apply_arch_options();
+  // The int8 weights read prompts on int8 activations, one scale per row and 128 columns (XEN_W8_PF_A8=off: bf16 activations).
+  if (cfg_.w_dense && opt.dense_bytes == 1) k::w8g32_pf_default_a8(k::W8PfA8::group);
   const int C = static_cast<int>(fab.size());
   if (C < 1 || C > 2) throw std::runtime_error("qwen35 model: runs on one card (TP1) or two (TP2)");
   // the MLP's columns per card, fixed here for the whole load: the store's plan, Mlp, the adapter and every size below
@@ -520,7 +550,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   if(!trained_dir.empty()) {
     // The selector's buffers depend on the slots and the context, not on the pool: an auto pool (kv_pool_tokens < 0)
     // is sized after them by kv_fit, from the VRAM they leave.
-    if (llama || flint || opt_.kv!=k::QsaKv::i8v4 || opt_.attn_select!=0 ||
+    if (llama || cfg_.windowed() || opt_.kv!=k::QsaKv::i8v4 || opt_.attn_select!=0 ||
         opt_.kv_pool_tokens==0 || opt_.dflash_dir.empty() || cap_<=2048 || cap_>trained_qsa::kMaxContext)
       throw std::invalid_argument("trained QSA requires Swift, a shared int8-v4 pool (a token count or auto), context 2049..262144, a drafter and no other selector");
     const auto bank=model::Checkpoint::open(trained_dir,false);
@@ -566,6 +596,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   const model::Checkpoint ck = model::Checkpoint::open(dir);
   const bool head_only_int4 = !ck.find("lm_head.weight") && ck.find("lm_head.qweight");
   if (flint && (opt.head_w4 || opt.head_rescore > 0)) throw std::invalid_argument("qwen35 model: arch flint's lm_head is the checkpoint's MLX int4 (no lm_head switch)");
+  if (muse && (opt.head_w4 || opt.head_rescore > 0 || draft_rows_w4(opt))) throw std::invalid_argument("qwen35 model: arch muse_glimmer's lm_head is BF16 (no int4 rows)");
   if (head_only_int4 && !opt.head_w4)
     throw std::runtime_error("qwen35 model: " + dir + " has an int4-only lm_head (no bf16 rows); serve it with --lm-head int4");
   if (head_only_int4 && opt.head_rescore > 0)
@@ -575,7 +606,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   if (opt.head_rescore > 0 && !opt.head_w4) throw std::invalid_argument("qwen35 model: head_rescore needs head_w4 (the int4 rows score)");
   const bool draft_w4 = draft_rows_w4(opt);
   if ((opt.head_w4 || draft_w4) && !ck.find("lm_head.qweight"))
-    throw std::runtime_error("qwen35 model: an int4 lm_head but " + dir + " has no lm_head.qweight (xenithium-bake head4-calib)");
+    throw std::runtime_error("qwen35 model: an int4 lm_head but " + dir + " has no lm_head.qweight (blueshift-bake head4-calib)");
   const std::vector<model::DenseSpec> dense_plan = dense_plan_of(ck, *arch, opt_);
   check_mlp_slices(ck, dense_plan, cfg_, opt_.mlp_columns);  // gate, up and down of a card name the same columns
   dense_->load(ck, dense_plan, opt.threads);
@@ -656,7 +687,12 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     for (int l = 0; l < L; ++l) {
       const std::string Lp = P + "layers." + std::to_string(l) + ".";
       cd->in_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "input_layernorm.weight").ptr));
-      cd->post_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "post_attention_layernorm.weight").ptr));
+      // the norm before the MLP; arch muse_glimmer names it apart and norms each output before its residual add too
+      cd->post_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + (muse ? "pre_feedforward_layernorm.weight" : "post_attention_layernorm.weight")).ptr));
+      if (muse) {
+        cd->mix_out_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "post_attention_layernorm.weight").ptr));
+        cd->mlp_out_norm.push_back(reinterpret_cast<const bf16 *>(dense_->at(c, Lp + "post_feedforward_layernorm.weight").ptr));
+      }
     }
     const auto gs = gdn_.shape_of(c);
     const auto as = attn_.shape_of(c);
@@ -835,7 +871,7 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
     }
   }
   pf_ready_peer_targets();
-  if (const std::optional<MlpRowsSetup> rows = mlp_rows_setup(opt_, C)) {  // h in the cards' stage arenas, the reduce on the mixers' wire
+  if (const std::optional<MlpRowsSetup> rows = mlp_rows_setup(cfg_, opt_, C)) {  // h in the cards' stage arenas, the reduce on the mixers' wire
     std::vector<bf16 *> h;
     std::vector<const k::PairRowsWire *> w;
     for (auto &cd : cards_) {
@@ -847,7 +883,8 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   }
   if (!opt.dflash_dir.empty()) {  // the DFlash 2 drafter (own store, context rings, scratch; the target's embedding, lm_head)
     if (opt.prefill_slices) throw std::invalid_argument("qwen35 model: the drafter needs the many-row prefill (prefill_slices false)");
-    const DFlashOptions dop = dflash_options_of(opt, llama || flint);
+    DFlashOptions dop = dflash_options_of(opt, llama || flint);
+    dop.logit_mult = cfg_.logit_mult, dop.logit_cap = cfg_.logit_cap;
     DFlashTarget tg;  // the shared drafter takes the target's sizes, embedding tables and lm_head rows
     tg.hidden = cfg_.hidden, tg.layers = cfg_.layers, tg.vocab = cfg_.vocab, tg.eos = cfg_.eos;
     for (int c = 0; c < static_cast<int>(fab.size()); ++c) tg.embed.push_back(head_->embed_table(c)), tg.lm.push_back(head_->lm_weights(c));
@@ -988,16 +1025,22 @@ Model::Model(Fabric &fab, const std::string &dir, const ModelOptions &opt) : fab
   load_s_ = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 }
 
+void Model::drain() {
+  for (auto &cd : cards_)
+    if (cd->side) cd->side->wait();
+  for (auto &q : snap_q_)
+    if (q) q->wait();
+  fab_.drain();
+}
+
 Model::~Model() {
-  for (size_t c = 0; c < fab_.size(); ++c) fab_.compute(c).wait();
+  drain();
   if (a8_rows_) {  // the registry holds this model's matrix pointers
     k::w4a8_rows_set(false);
     for (const uint8_t *w : a8_mats_) k::w4a8_rows_unregister(w);
   }
   graphs_.reset();  // the recorded graphs reference the buffers below
   lend_forget();  // the kernels' kept layouts point into the KV buffers
-  for (auto &q : snap_q_)
-    if (q) q->wait();
   for (auto &r : snaps_)
     for (void *p : r.host)
       if (p) fab_.release(p);
@@ -1008,8 +1051,6 @@ Model::~Model() {
   if (lg_host_) fab_.release(lg_host_);
   for (float *p : lp_raw_) fab_.release(p);
   for (float *p : lp_dev_) fab_.release(p);
-  for (auto &cd : cards_)
-    if (cd->side) cd->side->wait();
   for (auto &cd : cards_)
     for (void *p : cd->mem) fab_.release(p);
   for (auto &m : kv_mem_)
@@ -1175,7 +1216,7 @@ void Model::lend_forget() {
 // The target's decode int4 matrices by pointer (kernels::w4a8_rows_register) and the cards' scratch for A's codes;
 // StepOptions::w4_a8 switches the kernels over. The dense 27B's plain symmetric g128 matrices.
 void Model::a8_rows_init() {
-  if (cfg_.llama() || cfg_.flint || moe_ || !mlp_) return;
+  if (cfg_.llama() || cfg_.flint || cfg_.w_dense || moe_ || !mlp_) return;
   const size_t C = cards_.size();
   int max_k = 0;
   bool ok = true;
@@ -1407,7 +1448,7 @@ size_t sliding_ring_bytes(const AttnSet &attn, int ring_rows, int slots, int car
 
 size_t sliding_ring_bytes(const Config &cfg, const ModelOptions &opt, int cards) {
   const bool eight_rows = cfg.llama() || cfg.flint;
-  const ModelOptions run = arch_options(opt, cfg.llama(), cfg.flint);
+  const ModelOptions run = arch_options(opt, cfg.llama(), cfg.windowed(), cfg.w_dense);
   const ModelDims dims = model_dims(cfg, run, cards, eight_rows);
   const AttnSet attn = AttnSet::layout(cfg, cards, run.kv);
   size_t most = 0;
@@ -1604,10 +1645,10 @@ size_t Model::snap_bytes(int c) const {
 }
 
 // arch flint: a snapshot at pos holds each sliding layer's ring pages of the positions a row at pos or after
-// reads below pos: the pages (p / 64) of p in [pos - window + 1, pos), at most kRingSnapPages, as [k][v][k scales][v
-// scales] x kRingSnapPages pages per layer (page j = page number pos0 + j, pos0 = max(0, (pos - 1) / 64 + 1 -
-// kRingSnapPages)). The full layers' KV is in the slot's pool pages (kept by the prefix cache) and nothing else holds
-// sequence state.
+// reads below pos: the pages (p / 64) of p in [pos - window + 1, pos), at most N = AttnSet::ring_snap_pages(), as
+// [k][v] [k scales][v scales] x N pages per layer (page j = page number pos0 + j, pos0 = max(0, (pos - 1) / 64 + 1 -
+// N)). The full layers' KV is in the slot's pool pages (kept by the prefix cache) and nothing else holds sequence
+// state.
 size_t Model::ring_snap_bytes(int c) const { return ring_snapshot_bytes(attn_, ring_rows_, c); }
 
 // The slot's ring windows at pos <-> buf (ring_snap_bytes' layout) on q; at most two contiguous runs of ring pages per
@@ -1618,7 +1659,8 @@ sycl::event Model::ring_snap_copy(int c, sycl::queue &q, int slot, int64_t pos, 
   const size_t kvb = k::gqa_page_kv_bytes(as), sfb = sc ? k::gqa_page_scale_floats(as) * 4 : 0;
   const size_t vb = k::gqa_page_v_bytes(as), vsfb = sc ? k::gqa_page_vscale_floats(as) * 4 : 0;
   const int64_t pn1 = pos > 0 ? (pos - 1) / k::kQsaPage + 1 : 0;  // page numbers [pn0, pn1)
-  const int64_t pn0 = std::max<int64_t>(0, pn1 - kRingSnapPages);
+  const int snap_pages = attn_.ring_snap_pages();
+  const int64_t pn0 = std::max<int64_t>(0, pn1 - snap_pages);
   sycl::event last;
   bool first = true;
   auto cp = [&](void *dst, const void *src, size_t n) {
@@ -1635,12 +1677,12 @@ sycl::event Model::ring_snap_copy(int c, sycl::queue &q, int slot, int64_t pos, 
     };
     const B bufs[4] = {{static_cast<char *>(static_cast<void *>(kc.k)), kvb}, {static_cast<char *>(static_cast<void *>(kc.v)), vb},
                        {reinterpret_cast<char *>(kc.ks), sfb}, {reinterpret_cast<char *>(kc.vs), vsfb}};
-    // each part at its own offset ([k][v][k scales][v scales] x kRingSnapPages)
+    // each part at its own offset ([k][v][k scales][v scales] x snap_pages)
     size_t off = 0;
     for (int bi = 0; bi < (sc ? 4 : 2); ++bi) {
       const B &bb = bufs[bi];
       char *h = buf + off;
-      off += kRingSnapPages * bb.pb;
+      off += static_cast<size_t>(snap_pages) * bb.pb;
       for (int64_t pn = pn0; pn < pn1;) {  // a run of consecutive ring indices
         const int64_t ri = pn % rp;
         const int64_t run = std::min<int64_t>(pn1 - pn, rp - ri);
@@ -1651,7 +1693,7 @@ sycl::event Model::ring_snap_copy(int c, sycl::queue &q, int slot, int64_t pos, 
         pn += run;
       }
     }
-    buf += kRingSnapPages * (kvb + vb + sfb + vsfb);  // = gqa_page_total_bytes (ring_snap_bytes)
+    buf += static_cast<size_t>(snap_pages) * (kvb + vb + sfb + vsfb);  // = gqa_page_total_bytes (ring_snap_bytes)
   }
   return last;
 }
@@ -1718,7 +1760,7 @@ void Model::snap_copy(int slot, SnapRec &r, bool save) {
       last = q.ext_oneapi_submit_barrier();
       h += dflash_->ring_slot_bytes(static_cast<int>(c));
     }
-    if (cfg_.flint) {  // the sliding layers' ring windows
+    if (cfg_.windowed()) {  // the sliding layers' ring windows
       const sycl::event e = ring_snap_copy(static_cast<int>(c), q, slot, r.pos, h, save, dep);
       dep = sycl::event{};
       last = q.ext_oneapi_submit_barrier({e});
@@ -1732,6 +1774,23 @@ void Model::snap_copy(int slot, SnapRec &r, bool save) {
   }
 }
 
+int Model::snap_slot() {
+  int id = -1, leased = 0;
+  for (size_t i = 0; i < snaps_.size() && id < 0; ++i) {
+    if (snaps_[i].idle()) id = static_cast<int>(i);
+    else leased += !snaps_[i].used;  // freed, but the KV store still copies it: it does not count against the capacity
+  }
+  if (id < 0) {
+    if (static_cast<int>(snaps_.size()) - leased >= snap_cap_) return -1;
+    snaps_.emplace_back();
+    id = static_cast<int>(snaps_.size()) - 1;
+  }
+  SnapRec &r = snaps_[static_cast<size_t>(id)];
+  if (r.host.empty())
+    for (size_t c = 0; c < cards_.size(); ++c) r.host.push_back(fab_.alloc_host(std::max<size_t>(snap_bytes(static_cast<int>(c)), 4096)));
+  return id;
+}
+
 int Model::snap_save(int slot) {
   if (snap_cap_ <= 0) return -1;
   if (slot < 0 || slot >= slots()) throw std::invalid_argument("qwen35 model: no such slot");
@@ -1739,17 +1798,9 @@ int Model::snap_save(int slot) {
   save_seq();
   const Seq &sq = seqs_[static_cast<size_t>(slot)];
   if (!sq.pf_committed) throw std::logic_error("qwen35 model: a snapshot is taken right after a prefill call (a committed state)");
-  int id = -1;
-  for (size_t i = 0; i < snaps_.size() && id < 0; ++i)
-    if (!snaps_[i].used) id = static_cast<int>(i);
-  if (id < 0) {
-    if (static_cast<int>(snaps_.size()) >= snap_cap_) return -1;
-    snaps_.emplace_back();
-    id = static_cast<int>(snaps_.size()) - 1;
-  }
+  const int id = snap_slot();
+  if (id < 0) return -1;
   SnapRec &r = snaps_[static_cast<size_t>(id)];
-  if (r.host.empty())
-    for (size_t c = 0; c < cards_.size(); ++c) r.host.push_back(fab_.alloc_host(std::max<size_t>(snap_bytes(static_cast<int>(c)), 4096)));
   r.pos = sq.pos;
   r.qsa_owner=-1;
   if(qsa_resident_snapshots() && trained_qsa3_ && sq.pos>0 && sq.pos%k::kQsaPage==0 &&
@@ -1841,6 +1892,68 @@ std::vector<k::KvPageBuf> Model::kv_page_bufs(int c) const {  // every paged KV 
   if (mtp_)
     for (const auto &b : mtp_->kv_page_bufs(c)) bufs.push_back(b);
   return bufs;
+}
+
+// ---- the KV store's view ----
+
+namespace {
+struct SnapMeta {  // SnapRec's host part as stored (core::kKvStoreVersion covers its layout)
+  int64_t pos, rope_delta, parity;
+};
+}  // namespace
+
+SideCopy &Model::side_copy() {
+  if (!side_copy_) side_copy_ = std::make_unique<SideCopy>(fab_);
+  return *side_copy_;
+}
+
+void Model::settle_kv(int slot) {
+  if (mtp_) mtp_->settle(*head_, slot, std::numeric_limits<int64_t>::max());
+}
+
+std::string Model::store_layout() const {
+  std::string s = "qwen35 cards " + std::to_string(cards()) + " ring rows " + std::to_string(ring_rows_);
+  for (size_t t = 0; t < tier_limit_.size(); ++t)
+    s += "\ntier " + std::to_string(tier_limit_[t]) + " " + std::to_string(tier_factor_[t]) + " " + std::to_string(tier_base_[t]);
+  for (int c = 0; c < cards(); ++c) {
+    s += "\ncard";
+    for (const auto &b : kv_page_bufs(c)) s += " " + std::to_string(b.page_bytes);
+    s += " | " + std::to_string(gdn_.layers.size()) + " " + std::to_string(snapshot_bytes_of(gdn_, attn_, ring_rows_, c) - ring_snap_bytes(c)) + " " +
+         std::to_string(dflash_ ? dflash_->ring_slot_bytes(c) : 0) + " " + std::to_string(ring_snap_bytes(c));
+  }
+  return s;
+}
+
+model::SnapBytes Model::snap_bytes_of(int id) {
+  const SnapRec &r = snaps_.at(static_cast<size_t>(id));
+  const SnapMeta m{r.pos, r.rope_delta, r.parity};
+  model::SnapBytes b{.id = id, .meta = {reinterpret_cast<const char *>(&m), sizeof m}, .host = {}, .wait = {}, .hold = r.lease};
+  b.wait = [saved = r.saved, read = r.read]() mutable {
+    for (sycl::event &e : saved) e.wait_and_throw();
+    for (sycl::event &e : read) e.wait_and_throw();
+  };
+  for (void *p : r.host) b.host.push_back(static_cast<char *>(p));
+  return b;
+}
+
+model::SnapBytes Model::snap_new() {
+  const int id = snap_slot();
+  if (id < 0) return {};
+  snaps_[static_cast<size_t>(id)].used = true;
+  return snap_bytes_of(id);  // (its wait: a restore of the id's last snapshot may still read the buffers)
+}
+
+size_t Model::snap_meta_bytes() { return sizeof(SnapMeta); }
+
+void Model::snap_set_meta(int id, const std::string &meta) {
+  SnapMeta m;
+  if (meta.size() != sizeof m) throw std::logic_error("qwen35 model: a stored snapshot of another layout");
+  std::memcpy(&m, meta.data(), sizeof m);
+  SnapRec &r = snaps_.at(static_cast<size_t>(id));
+  r.pos = m.pos;
+  r.rope_delta = m.rope_delta;
+  r.parity = static_cast<int>(m.parity);
+  r.qsa_owner = -1;
 }
 
 void Model::kv_copy_pairs(const std::vector<int32_t> &pairs) {  // [n src pages][n dst pages], every card, waits
@@ -2021,7 +2134,7 @@ struct Model::Graphs {
 
 bool Model::graph_step() const {
   if (!sopt_.graphs || opt_.profile) return false;
-  if (cfg_.flint) return true;
+  if (cfg_.windowed()) return true;
   // arch qwen35 decode step graphs (opt-in); never with a host hook or a diagnostic that reads / checks on the host
   static const bool on = [] {
     if (!util::env_starts_with_one("XEN_STEP_GRAPHS")) return false;
@@ -2057,14 +2170,15 @@ void Model::run_graph(int rows, int seg_rows, int pb) {
   int64_t bound = static_cast<int64_t>(cap_);
   if (pb >= 0 && !fl) {
     // the attention kernel's variant thresholds (gqa.cpp gqa_attn_group / pf_seg): record at the class's top value
-    constexpr int64_t kCls[] = {32768, 65536, 131072, 196608};
+    // (8192: arch muse's 4-row groups; the other archs have no variant there and would only record more graphs)
+    constexpr int64_t kCls[] = {8192, 32768, 65536, 131072, 196608};
     bound = static_cast<int64_t>(cap_);
     for (const int64_t t : kCls)
-      if (pb < t) { bound = std::min<int64_t>(t - 1, static_cast<int64_t>(cap_)); break; }
+      if (pb < t && (t != 8192 || cfg_.muse)) { bound = std::min<int64_t>(t - 1, static_cast<int64_t>(cap_)); break; }
   }
   // the GDN replay bound as the core's template classes (a larger bound is exact): 1, 4, 8, 16, at most rows_max_
   const int acc_true = gdn_accept_max_;
-  const int acc = cfg_.flint ? acc_true : std::min(rows_max_, acc_true <= 1 ? 1 : acc_true <= 4 ? 4 : acc_true <= 8 ? 8 : 16 > acc_true ? 16 : acc_true);
+  const int acc = fl ? acc_true : gdn_.layers.empty() ? 1 : std::min(rows_max_, acc_true <= 1 ? 1 : acc_true <= 4 ? 4 : acc_true <= 8 ? 8 : 16 > acc_true ? 16 : acc_true);
   const std::array<int64_t, 13> key =
       fl ? std::array<int64_t, 13>{rows, seg_rows, mix_parity_, mlp_p, moe_p}
          : std::array<int64_t, 13>{rows, seg_rows, mix_parity_, mlp_p, moe_p, tree_attn_, tree_gdn_, qsa_step_sparse_,
@@ -2179,7 +2293,7 @@ void Model::run_layers(int rows, int seg_rows, int pb) {
     for (int i = 0; i < 4; ++i) prof_.gdn_parts[i] += p[i], prof_.gdn += p[i];
   }
   for (const auto &e : ev.aev) {
-    const double p[6] = {ev_us(e.qkv), ev_us(e.prep), ev_us(e.attn), ev_us(e.merge), ev_us(e.o), ev_us(e.reduce)};
+    const double p[6] = {ev_us(e.qkv), ev_us(e.prep), ev_us(e.attn), e.merge == e.attn ? 0.0 : ev_us(e.merge), ev_us(e.o), ev_us(e.reduce)};
     for (int i = 0; i < 6; ++i) prof_.attn_parts[i] += p[i], prof_.attn += p[i];
   }
   for (const auto &e : ev.mev) {
@@ -2212,9 +2326,9 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
   std::vector<MlpWeights> mw(C);
   const bool pr = sev != nullptr;
   const int sel_pages = tree_attn_ ? 0 : attn_select();  // a tree step is under the page budget (verify_batch): the dense launch
-  // gate|up's own k split (StepOptions::w4_items_gu; TP1: 8), 0 = the auto split of w4_items; either way the split of
-  // the equal split's gate | up width on every card (Mlp::gate_up_ksplit_n)
-  const int gu_ks = gate_up_items() > 0 ? k::w4a16_ksplit_for(mlp_->gate_up_ksplit_n(), H, gate_up_items()) : 0;
+  // gate|up's own k split (StepOptions::w4_items_gu; TP1: 8), 0 = the auto split of w4_items (or of the dense GEMMs);
+  // either way the split of the equal split's gate | up width on every card (Mlp::gate_up_ksplit_n)
+  const int gu_ks = gate_up_items() > 0 && !cfg_.w_dense ? k::w4a16_ksplit_for(mlp_->gate_up_ksplit_n(), H, gate_up_items()) : 0;
   const bool q_hook = attn_q_fn_ && rows == 1;  // on_attn_q
   std::vector<sycl::event> q_ready(C);
   size_t attn_row = 0;  // the attention layers before layer l
@@ -2251,6 +2365,7 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
         auto ev = k::gqa_decode(q, ash, rows, x, attn_.w[c][l], cd.kv[l], cd.rope, gs, asc, wire, mix_parity_, cd.mix);
         if (pc) sev->aev.push_back(ev);
         if (q_hook) q_ready[c] = ev.attn;
+        if (cfg_.muse) out_norm(q, rows, cd.mix_out_norm[l], cd.mix);
       } else {
         k::GdnState st = cd.gdn[l];  // the segment records carry each sequence's accept and parity
         st.seg_rows = seg_rows;
@@ -2284,7 +2399,10 @@ void Model::submit_layers(int rows, int seg_rows, int pb, StepEvents *sev) {
     }
     for (size_t c = 0; c < C; ++c) mw[c] = mlp_weights(static_cast<int>(c), l);
     mlp_->run(rows, xn, mw, gu_ks);
-    for (size_t c = 0; c < C; ++c) mlp_out[c] = mlp_->card(static_cast<int>(c)).out;
+    for (size_t c = 0; c < C; ++c) {
+      mlp_out[c] = mlp_->card(static_cast<int>(c)).out;
+      if (cfg_.muse) out_norm(fab_.compute(c), rows, cards_[c]->mlp_out_norm[l], mlp_->card(static_cast<int>(c)).out);
+    }
     if (pr) sev->mev.push_back(mlp_->events(opt_.profile_card));
   }
   head_->final_norm(rows, mlp_out);
@@ -2528,7 +2646,8 @@ void Model::verify_batch(const std::vector<SeqRows> &segs) {
   gdn_accept_max_ = amax;
   gdn_commit_ = sr == 1 && k_wide == ns;  // (an unequal step has sr >= 2: nothing committed, its 1-row segments replay)
   for (size_t c = 0; c < cards_.size(); ++c) k::w4a16_set_min_items(fab_.device(c), sopt_.w4_items);
-  const int64_t pos_bound = std::min<int64_t>(cap_, need);
+  // at least the step's rows (gqa_decode's rule): many very short sequences have more rows together than any has positions
+  const int64_t pos_bound = std::min<int64_t>(cap_, std::max<int64_t>(need, rows));
   if (tree_attn_ && selects_pages(pos_bound))  // the engine asks first (StepModelAdapter::verifies_trees)
     throw std::invalid_argument("qwen35 model: a tree step attends densely; this step passes the page budget of the selected attention");
   const int sel_pages = tree_attn_ ? 0 : attn_select();  // (submit_layers' rule: a tree step attends densely)
@@ -2783,7 +2902,7 @@ void Model::check_attn_qk(const ModelOptions &o) const {  //
 void Model::check_prefill_select(const ModelOptions &o) const {
   if (o.prefill_select == 0) return;
   if (o.prefill_select < 32 || o.prefill_select > k::kGqaSelMax) throw std::invalid_argument("qwen35 model: prefill_select 0 or 32..4096 pages");
-  if (cfg_.flint || cfg_.llama())
+  if (cfg_.windowed() || cfg_.llama())
     throw std::invalid_argument("qwen35 model: page-selected prefill (prefill_select) is built for qwen35 (6 q heads per kv head, head_dim 256)");
   if (o.prefill_slices || o.prefill_attn_slices || o.prefill_attn != k::kGqaAttnFa)
     throw std::invalid_argument("qwen35 model: page-selected prefill (prefill_select) runs the many-row fa attention body (prefill_attn 3, no slices)");
@@ -2796,7 +2915,7 @@ void Model::check_prefill_select(const ModelOptions &o) const {
 
 void Model::check_decode_attn(const StepOptions &o) const {
   if (o.attn_qk == 0 && o.attn_p_lo) return;
-  if (cfg_.flint || cfg_.llama()) throw std::invalid_argument("qwen35 model: the decode attention numerics (attn_qk / attn_p_lo) are built for qwen35 (grp 6, head_dim 256)");
+  if (cfg_.windowed() || cfg_.llama()) throw std::invalid_argument("qwen35 model: the decode attention numerics (attn_qk / attn_p_lo) are built for qwen35 (grp 6, head_dim 256)");
   if (o.attn_qk < 0 || o.attn_qk > 2) throw std::invalid_argument("qwen35 model: attn_qk 0..2");
   if (o.attn_qk && opt_.kv == k::QsaKv::bf16) throw std::invalid_argument("qwen35 model: int8 decode q.k (attn_qk) needs the int8 KV");
   if (o.attn_qk == 2 && o.attn_p_lo) throw std::invalid_argument("qwen35 model: attn_qk 2 runs with attn_p_lo false");
@@ -2846,7 +2965,8 @@ void Model::set_prefill_options(const ModelOptions &o) {
   opt_.prefill_fused_swiglu = o.prefill_fused_swiglu;
   opt_.prefill_embed_chunk = o.prefill_embed_chunk;
   opt_.prefill_chunk_run = o.prefill_chunk_run;
-  apply_arch_options(cfg_.llama(), cfg_.flint);
+  opt_.prefill_sections = o.prefill_sections;
+  apply_arch_options();
 }
 
 void Model::prefill(const int32_t *ids, int n, const std::function<void(int64_t, int)> &on_rows, int32_t next) {
@@ -2881,6 +3001,10 @@ MlpWeights Model::mlp_weights(int c, int l) const {
 
 bool Model::pf_codes_only(int m) const {
   return k::w4a16_pf_a8() && opt_.prefill_a8_keep.empty() && m / 2 > std::max(opt_.prefill_short, 0) + 4 && (cards() == 1 || (m / 2) % 4 == 0);
+}
+
+sycl::event Model::out_norm(sycl::queue &q, int rows, const bf16 *w, bf16 *out) const {
+  return k::rms_norm(q, rows, cfg_.hidden, out, nullptr, nullptr, w, static_cast<float>(cfg_.post_eps), out);
 }
 
 int Model::call_align() const { return k::gqa_attn_fa_tail() == 0 && k::w4a16_pf_onednn() == 0 ? 64 : prefill_chunk(); }
@@ -2922,7 +3046,8 @@ void Model::pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend,
     k::pair_split_share(q, cd.side ? &*cd.side : nullptr, c, m, sets, cd.pf_split, pend, hi > lo ? &own : nullptr);
   }
   if (proj && hi > lo) proj(lo, hi);
-  k::pair_split_wait(q, cd.pf_split, pend);
+  const sycl::event got = k::pair_split_wait(q, cd.pf_split, pend);
+  if (pf_cuts_on_) pf_cuts_[c].push_back({pf_cut_base_, pf_cut_base_ + 1, got});
   auto part = [&](int r0, int r1) {
     if (r1 <= r0) return;
     if (mode == PfNorm::owner)  // the peer's codes and row-major scales arrived; the group-major scales from them
@@ -2935,6 +3060,32 @@ void Model::pf_norm(int c, int m, const bf16 *add, const bf16 *w, uint32_t pend,
   if (proj) {
     if (lo > 0) proj(0, lo);
     if (hi < m) proj(hi, m);
+  }
+}
+
+void Model::pf_cut_stamp(int c, int before) {
+  auto &q = fab_.compute(static_cast<size_t>(c));
+  if (!pf_cut_word_[c]) {
+    pf_cut_word_[c] = static_cast<uint64_t *>(fab_.alloc(static_cast<size_t>(c), 64));
+    cards_[static_cast<size_t>(c)]->mem.push_back(pf_cut_word_[c]);
+  }
+  pf_cuts_[c].push_back({before, -1, k::stamp(q, pf_cut_word_[c])});
+}
+
+void Model::pf_cuts_read() {
+  using P = sycl::info::event_profiling::command_start;
+  using Q = sycl::info::event_profiling::command_end;
+  for (int c = 0; c < 2; ++c) {
+    uint64_t t = 0;
+    for (const PfCut &x : pf_cuts_[c]) {
+      const uint64_t a = x.at.get_profiling_info<P>(), b = x.at.get_profiling_info<Q>();
+      if (x.before >= 0) pf_prof_.sections[c][x.before] += static_cast<double>(a - t) * 1e-6;
+      if (x.wait >= 0) pf_prof_.sections[c][x.wait] += static_cast<double>(b - a) * 1e-6;
+      t = b;
+    }
+    pf_cuts_[c].clear();
+    for (const sycl::event &e : pf_sent_[c]) pf_prof_.sent[c] += ev_us(e) / 1e3;
+    pf_sent_[c].clear();
   }
 }
 
@@ -3105,17 +3256,9 @@ void Model::snap_arm(int slot, int64_t pos) {
 
 int Model::snap_take() {
   if (!capt_.ready) return -2;
-  int id = -1;
-  for (size_t i = 0; i < snaps_.size() && id < 0; ++i)
-    if (!snaps_[i].used) id = static_cast<int>(i);
-  if (id < 0) {
-    if (static_cast<int>(snaps_.size()) >= snap_cap_) return -1;
-    snaps_.emplace_back();
-    id = static_cast<int>(snaps_.size()) - 1;
-  }
+  const int id = snap_slot();
+  if (id < 0) return -1;
   SnapRec &r = snaps_[static_cast<size_t>(id)];
-  if (r.host.empty())
-    for (size_t c = 0; c < cards_.size(); ++c) r.host.push_back(fab_.alloc_host(std::max<size_t>(snap_bytes(static_cast<int>(c)), 4096)));
   r.pos = capt_.pos;
   // In-chunk capture: the call started covered (keys appended from its first row), so every complete
   // group below the page-aligned capture position is resident in the capturing slot.
@@ -3321,7 +3464,8 @@ bool Model::pf_step(int layers) {
     // one gather over the chunk (the previous chunk ended with both cards waited: the host ids are free)
     for (size_t c = 0; c < C; ++c) {
       std::memcpy(cards_[c]->pf_ids, ids, static_cast<size_t>(m) * 4);
-      head_->gather(static_cast<int>(c), cards_[c]->pf_ids, m, cards_[c]->pf_res);
+      const sycl::event e = head_->gather(static_cast<int>(c), cards_[c]->pf_ids, m, cards_[c]->pf_res);
+      head_->embed_norm(fab_.compute(c), m, cards_[c]->pf_res, e);
     }
   } else {
     for (int s = 0; s < S; ++s) {  // embed per slice into the chunk residual
@@ -3381,7 +3525,8 @@ bool Model::pf_step(int layers) {
   // the split two-card sum of a many-row producer's fp32 partials (both cards' partial on their queues); sent: the
   // producers already sent the peer's rows (pair_split_send). With defer the sum's peer rows stay pending (pend_seq_);
   // owner: its consumer norms each card's own rows (PfNorm owner / restore) and nothing is copied back.
-  auto split_sum = [&](auto part_of, bf16 *Card::*out, bool sent, bool owner = false) {
+  // norms (arch muse_glimmer): the sum's own norm before its add, each card's rows normed by their owner before the back copy.
+  auto split_sum = [&](auto part_of, bf16 *Card::*out, bool sent, bool owner, const std::vector<const bf16 *> Card::*norms, int l) {
     sycl::queue *qq[2] = {&fab_.compute(0), &fab_.compute(1)};
     sycl::queue *side[2] = {&*cards_[0]->side, &*cards_[1]->side};
     const float *part[2] = {part_of(0), part_of(1)};
@@ -3391,11 +3536,35 @@ bool Model::pf_step(int layers) {
     if (pr)
       for (size_t c = 0; c < C; ++c) fab_.compute(c).wait();  // the producers done: time the sum alone
     const auto t_split = std::chrono::steady_clock::now();
-    if (sent) {
-      k::pair_split_finish(qq, side, m, H, part, o, sp, pf_seq_, nullptr, owner ? k::SplitRows::owner : defer ? k::SplitRows::deferred : k::SplitRows::all);
+    if (sent && cfg_.muse) {
+      const k::PairSplitEvents fe = k::pair_split_finish(qq, side, m, H, part, o, sp, pf_seq_, nullptr, k::SplitRows::owner);
+      void *const dst[2] = {o[0], o[1]};
+      const k::SplitShare back[1] = {{dst, static_cast<size_t>(H) * 2}};
+      for (int c = 0; c < 2; ++c) {
+        const k::RowRange own_rows = k::pair_split_owner_rows(sp[c], c, m);
+        const int lo = own_rows.lo, hi = own_rows.hi;
+        const sycl::event own = out_norm(*qq[c], hi - lo, (cards_[static_cast<size_t>(c)].get()->*norms)[static_cast<size_t>(l)], o[c] + static_cast<size_t>(lo) * H);
+        k::pair_split_share(*qq[c], side[c], c, m, back, sp[c], pf_seq_, &own);
+        if (pf_cuts_on_) {
+          pf_cuts_[c].push_back({pf_cut_base_ + 3, pf_cut_base_ + 4, fe.recv[c]});
+          pf_cut_stamp(c, pf_cut_base_ + 5);
+        }
+      }
       if (defer) pend_seq_ = pf_seq_;
+      else
+        for (int c = 0; c < 2; ++c) k::pair_split_wait(*qq[c], sp[c], pf_seq_);
+    } else if (sent) {
+      const k::PairSplitEvents fe = k::pair_split_finish(qq, side, m, H, part, o, sp, pf_seq_, nullptr, owner ? k::SplitRows::owner : defer ? k::SplitRows::deferred : k::SplitRows::all);
+      if (defer) pend_seq_ = pf_seq_;
+      if (pf_cuts_on_)
+        for (int c = 0; c < 2; ++c) {
+          pf_cuts_[c].push_back({pf_cut_base_ + 3, pf_cut_base_ + 4, fe.recv[c]});
+          pf_cut_stamp(c, pf_cut_base_ + 5);
+        }
     } else {
       k::pair_split_rows(qq, m, H, part, o, sp, pf_seq_);
+      if (cfg_.muse)
+        for (size_t c = 0; c < C; ++c) out_norm(*qq[c], m, (cards_[c].get()->*norms)[static_cast<size_t>(l)], o[c]);
     }
     if (pr) {
       pf_wait_pending();
@@ -3449,6 +3618,9 @@ bool Model::pf_step(int layers) {
   };
   auto mode_of = [&](bool owner, bool stale) { return owner ? PfNorm::owner : stale ? PfNorm::restore : PfNorm::both; };
   bool stale = false;  // the residual's peer rows are stale on each card (the last norm ran on the owner's rows only)
+  pf_cuts_on_ = opt_.prefill_sections && defer && !pr && l0 == 0 && l1 == cfg_.layers && fab_.profiling();
+  if (pf_cuts_on_)
+    for (int c = 0; c < 2; ++c) pf_cuts_[c].clear(), pf_cut_stamp(c, -1);
   for (int l = l0; l < l1; ++l) {
     const bool full = cfg_.full_attention[l];
     std::array<k::GqaTrainedPrefill,2> pf_plan{};
@@ -3457,6 +3629,7 @@ bool Model::pf_step(int layers) {
     const PfNorm in_mode = pend_in ? mode_of(in_owner(l), stale) : PfNorm::both;
     if (!pend_in && stale) throw std::logic_error("qwen35 model: a stale residual without a pending sum to restore it");
     const bool pre_in = pend_in != 0 && rows_mode && (!full || !opt_.prefill_attn_slices);
+    pf_cut_base_ = 0;
     for (size_t c = 0; c < C; ++c) {
       Card &cd = *cards_[c];
       auto &q = fab_.compute(c);
@@ -3464,21 +3637,22 @@ bool Model::pf_step(int layers) {
       if (pre_in && full) {
         const k::GqaWeights &w = attn_.w[c][l];
         proj = [&](int lo, int hi) {
-          k::w4a16_gemm_pf(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, H, w.qkv.w, w.qkv.scales, cd.pf_gqa.y + static_cast<size_t>(lo) * w.qkv.n, w.qkv.n,
-                           w.qkv.n, w.qkv.k);
-          k::gqa_lora_qkv(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, w, cd.pf_gqa.y + static_cast<size_t>(lo) * w.qkv.n);
+          const bf16 *x = cd.pf_xn + static_cast<size_t>(lo) * H;
+          float *y = cd.pf_gqa.y + static_cast<size_t>(lo) * w.qkv_n();
+          pf_project(q, hi - lo, x, H, w, y);
+          k::gqa_lora_qkv(q, hi - lo, x, w, y);
         };
       } else if (pre_in) {
         const k::GdnWeights &w = gdn_.w[c][l];
         proj = [&](int lo, int hi) {
-          k::w4a16_gemm_pf(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, H, w.qkvz4.w, w.qkvz4.scales, cd.pf_gdn.yq + static_cast<size_t>(lo) * w.qkvz.n,
-                           w.qkvz.n, w.qkvz4.n, H);
+          pf_project(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, H, w, cd.pf_gdn.yq + static_cast<size_t>(lo) * w.qkvz.n);
           k::gdn_lora_qkv(q, hi - lo, cd.pf_xn + static_cast<size_t>(lo) * H, w, cd.pf_gdn.yq + static_cast<size_t>(lo) * w.qkvz.n);
         };
       }
       // an attention layer's xn feeds only its q|k|v GEMM (the GDN's a / b dots read the bf16 xn)
       pf_norm(static_cast<int>(c), m, l > 0 ? cd.pf_mlp : nullptr, cd.in_norm[l], pend_in, proj,
               full && rows_mode && !opt_.prefill_attn_slices && pf_codes_only(m) && !qsa_xn(l) && !lora_qkv(l), in_mode);
+      if (pf_cuts_on_) pf_cut_stamp(static_cast<int>(c), 2);
       if (trained_qsa3_ && trained_qsa_layer_[l]>=0) {
         if(multi) {
           for(const auto &sg:pf_.segs) if(qsa_covered_[sg.slot]>=0 && !(full && use_merged_plan(sg)))
@@ -3516,13 +3690,13 @@ bool Model::pf_step(int layers) {
         if (multi) {  // q|k|v and o over all rows, the K / V writes and the attention per segment
           auto &q = fab_.compute(c);
           const k::GqaWeights &w = attn_.w[c][l];
-          k::w4a16_gemm_pf(q, m, cd.pf_xn, H, w.qkv.w, w.qkv.scales, cd.pf_gqa.y, w.qkv.n, w.qkv.n, w.qkv.k);
+          pf_project(q, m, cd.pf_xn, H, w, cd.pf_gqa.y);
           k::gqa_lora_qkv(q, m, cd.pf_xn, w, cd.pf_gqa.y);
           for (const auto &sg : pf_.segs) {
             const size_t r0 = static_cast<size_t>(sg.row0);
             k::GqaRowsScratch ss = cd.pf_gqa;
             ss.qkv_ready = true, ss.o_later = true;
-            ss.y += r0 * static_cast<size_t>(w.qkv.n);
+            ss.y += r0 * static_cast<size_t>(w.qkv_n());
             ss.attn += r0 * static_cast<size_t>(ash.o_k());
             k::GqaShape as = ash;
             as.rope_rows = sg.rope ? cd.pf_rope + r0 * static_cast<size_t>(ash.rot) : nullptr;  // (a zero delta: the rope by position)
@@ -3560,14 +3734,14 @@ bool Model::pf_step(int layers) {
         }
         if (c == 0) ae = e;
       }
-      if (split) split_sum([&](int c) { return static_cast<const float *>(cards_[c]->pf_gqa.partial); }, &Card::pf_mix, send, post_mode != PfNorm::both);
+      if (split) split_sum([&](int c) { return static_cast<const float *>(cards_[c]->pf_gqa.partial); }, &Card::pf_mix, send, post_mode != PfNorm::both, &Card::mix_out_norm, l);
       if (lh)
         for (size_t c = 0; c < C; ++c) {
           Card &cd = *cards_[c];
           if (lh == 1) {
             const int ci = static_cast<int>(c);
             const k::GqaShape ash = attn_.shape_of(ci, l);
-            const size_t qn = static_cast<size_t>(attn_.w[c][l].qkv.n), ok = static_cast<size_t>(ash.o_k()), M = static_cast<size_t>(m);
+            const size_t qn = static_cast<size_t>(ash.qkv_n()), ok = static_cast<size_t>(ash.o_k()), M = static_cast<size_t>(m);
             lh_hash(ci, l, "attn.qkv", 1, cd.pf_gqa.y, M * qn * 4, qn * 4);
             lh_hash(ci, l, "attn.q", 0, cd.pf_gqa.q, M * ok * 2, ok * 2);
             lh_hash(ci, l, "attn.o", 0, cd.pf_gqa.attn, M * ok * 2, ok * 2);
@@ -3620,7 +3794,7 @@ bool Model::pf_step(int layers) {
           const auto gs = gdn_.shape_of(static_cast<int>(c));
           k::PairRowsWire pw = cd.pf_wire;
           pw.split = split;
-          k::w4a16_gemm_pf(q, m, cd.pf_xn, H, w.qkvz4.w, w.qkvz4.scales, cd.pf_gdn.yq, w.qkvz.n, w.qkvz4.n, H);
+          pf_project(q, m, cd.pf_xn, H, w, cd.pf_gdn.yq);
           k::gdn_lora_qkv(q, m, cd.pf_xn, w, cd.pf_gdn.yq);
           for (const auto &sg : pf_.segs) {
             const size_t r0 = static_cast<size_t>(sg.row0);
@@ -3666,7 +3840,7 @@ bool Model::pf_step(int layers) {
         const auto e = k::gdn_rows(fab_.compute(c), gdn_.shape_of(static_cast<int>(c)), m, cd.pf_xn, gdn_.w[c][l], rs, sc, C > 1 ? &pw : nullptr, pf_parity_, cd.pf_mix);
         if (c == 0) ge = e;
       }
-      if (split) split_sum([&](int c) { return static_cast<const float *>(cards_[c]->pf_gdn.partial); }, &Card::pf_mix, send, post_mode != PfNorm::both);
+      if (split) split_sum([&](int c) { return static_cast<const float *>(cards_[c]->pf_gdn.partial); }, &Card::pf_mix, send, post_mode != PfNorm::both, &Card::mix_out_norm, l);
       if (lh)
         for (size_t c = 0; c < C; ++c) {
           Card &cd = *cards_[c];
@@ -3692,11 +3866,14 @@ bool Model::pf_step(int layers) {
       }
       pf_parity_ ^= 1;
     }
+    if (cfg_.muse && !split)  // (split_sum normed its rows)
+      for (size_t c = 0; c < C; ++c) out_norm(fab_.compute(c), m, cards_[c]->mix_out_norm[l], cards_[c]->pf_mix);
     mark(full ? pf_prof_.attn : pf_prof_.gdn);
     // with the mixer sum pending, the MLP's gate|up runs on the card's own rows before the wait
     const uint32_t pend_mid = pend_seq_;
     const bool moe_l = moe_ && moe_->has(l);  // arch flint: the MoE block
     const bool pre_mid = pend_mid != 0 && !opt_.prefill_slices && opt_.prefill_fused_swiglu && !moe_l;
+    pf_cut_base_ = PfProfile::kSections / 2;
     for (size_t c = 0; c < C; ++c) {
       if (!moe_l) mw[c] = mlp_weights(static_cast<int>(c), l);
       std::function<void(int, int)> proj;
@@ -3704,6 +3881,7 @@ bool Model::pf_step(int layers) {
       // the dense MLP's xn feeds only its gate|up GEMM
       pf_norm(static_cast<int>(c), m, cards_[c]->pf_mix, cards_[c]->post_norm[l], pend_mid, proj,
               !moe_l && mlp_ && !opt_.prefill_slices && pf_codes_only(m) && !lora_gu(l), pend_mid ? post_mode : PfNorm::both);
+      if (pf_cuts_on_) pf_cut_stamp(static_cast<int>(c), pf_cut_base_ + 2);
     }
     if (!pend_mid && post_mode != PfNorm::both) throw std::logic_error("qwen35 model: an owner's-rows norm without its pending sum");
     stale = post_mode == PfNorm::owner;
@@ -3735,7 +3913,7 @@ bool Model::pf_step(int layers) {
         for (int i = 0; i < 5; ++i) pf_prof_.moe_parts[i] += ev_us(ev[i]) / 1e3;
       }
       pf_parity_ ^= 1;
-      if (split) split_sum([&](int c) { return moe_->rows_part(c); }, &Card::pf_mlp, send, next_own);
+      if (split) split_sum([&](int c) { return moe_->rows_part(c); }, &Card::pf_mlp, send, next_own, &Card::mlp_out_norm, l);
     } else if (!opt_.prefill_slices) {
       std::vector<bf16 *> outs(C);
       for (size_t c = 0; c < C; ++c) xs[c] = cards_[c]->pf_xn, outs[c] = cards_[c]->pf_mlp;
@@ -3751,7 +3929,9 @@ bool Model::pf_step(int layers) {
         for (int i = 0; i < (split ? 3 : 4); ++i) pf_prof_.mlp_parts[i] += ev_us(ev[i]) / 1e3;
         if (opt_.prefill_fused_swiglu) pf_prof_.mlp_parts[1] = 0;  // gate|up carries it
       }
-      if (split) split_sum([&](int c) { return mlp_->rows_part(c); }, &Card::pf_mlp, send, next_own);
+      if (split) split_sum([&](int c) { return mlp_->rows_part(c); }, &Card::pf_mlp, send, next_own, &Card::mlp_out_norm, l);
+      if (pf_cuts_on_)
+        for (int c = 0; c < 2; ++c) pf_sent_[c].push_back(mlp_->sent(c));
     } else {
       for (int s = 0; s < S; ++s) {
         for (size_t c = 0; c < C; ++c) xs[c] = cards_[c]->pf_xn + s * sl;
@@ -3769,6 +3949,8 @@ bool Model::pf_step(int layers) {
                   static_cast<size_t>(m) * H * 4, static_cast<size_t>(H) * 4);
         lh_rows(c, l, "mlp.out", cards_[c]->pf_mlp);
       }
+    if (cfg_.muse && !split)
+      for (size_t c = 0; c < C; ++c) out_norm(fab_.compute(c), m, cards_[c]->mlp_out_norm[l], cards_[c]->pf_mlp);
     mark(pf_prof_.mlp);
   }
   pf_.l = l1;
@@ -3854,10 +4036,11 @@ bool Model::pf_step(int layers) {
     fab_.compute(c).wait_and_throw();  // pos / acc host arrays live until here
     if (cards_[c]->side) cards_[c]->side->wait_and_throw();
   }
+  if (pf_cuts_on_) pf_cuts_read();
   lh_flush();
   mark(pf_prof_.head);
   pf_prof_.split += split_ms;
-  if (snap >= 0 && cfg_.flint) {  // arch flint: the ring windows at snap (the rings still hold them: ring_rows_ >= the chunk)
+  if (snap >= 0 && cfg_.windowed()) {  // the sliding layers' ring windows at snap (the rings still hold them: ring_rows_ >= the chunk)
     for (size_t c = 0; c < C; ++c) {
       // after the drafter's rings (snap_bytes' layout; flint has no GDN layer)
       char *rb = static_cast<char *>(cap_buf_[c]) + (snap_bytes(static_cast<int>(c)) - ring_snap_bytes(static_cast<int>(c)));
@@ -3900,7 +4083,7 @@ void Model::prefill_begin(const int32_t *ids, int n, int32_t next) {
 
 // What a call of several sequences may carry (model.hpp).
 int Model::prefill_merge_rows() const {
-  if (opt_.prefill_slices || opt_.prefill_attn_slices || !opt_.prefill_embed_chunk || moe_ || cfg_.flint || gdn_.layers.empty()) return 0;
+  if (opt_.prefill_slices || opt_.prefill_attn_slices || !opt_.prefill_embed_chunk || moe_ || cfg_.windowed() || gdn_.layers.empty()) return 0;
   int cap = prefill_chunk();
   if (k::w4a16_pf_onednn() > 0) cap = std::min(cap, k::w4a16_pf_onednn_rows() - 1);  // every row on the ESIMD bodies, as each segment's own call
   return cap;
@@ -4369,7 +4552,7 @@ std::vector<std::vector<int32_t>> Model::mtp_run(const std::vector<const bf16 *>
         id[c] = mtp_->tokens(static_cast<int>(c), prev);
       }
     }
-    mtp_->pass(*head_, r, hh, id, rec, k == 0 ? code : 1, static_cast<int>(std::min<int64_t>(cap_, bound)), which, kv_only, k);
+    mtp_->pass(*head_, r, hh, id, rec, k == 0 ? code : 1, static_cast<int>(std::min<int64_t>(cap_, std::max<int64_t>(bound, r))), which, kv_only, k);
     if (!kv_only) q0.memcpy(mtp_drafts_ + k * k::kStepRows32, mtp_->tokens(0, which), static_cast<size_t>(r) * 4);
   }
   std::vector<std::vector<int32_t>> out(static_cast<size_t>(ns));

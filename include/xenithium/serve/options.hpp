@@ -1,4 +1,5 @@
-// Xenithium · every setting of xenithium-server, parsed once and handed to the serving backend of the checkpoint's arch
+// Changed by khr0za.
+// Xenithium · every setting of blueshift-server, parsed once and handed to the serving backend of the checkpoint's arch
 // (serve/backend.hpp). Each bound field has one entry in the settings catalog (src/settings/catalog/: its key, flag,
 // bounds and description; the default is the initialiser here). A backend reads the fields that apply to it;
 // arch-specific resolution of shared settings (e.g. flint's prefill numerics for `auto`) happens in its backend, never
@@ -9,6 +10,8 @@
 #include <cstdint>
 #include <string>
 #include <vector>
+
+#include "xenithium/serve/served_name.hpp"
 
 namespace xenithium::serve {
 
@@ -21,7 +24,7 @@ struct Options {
   std::string chat_template = "auto";  // auto | builtin | jinja | FILE
   std::string host = "0.0.0.0";
   int port = 8000;
-  std::string served_name = "xenithium";
+  std::string served_name{kDefaultServedName};
   bool stub = false;  // GPU-less scripted engine behind the real server
   // --plan [idle]: print the load's memory plan as JSON (no model load) and exit, on the cards' free VRAM now (measured)
   // or on idle cards (the card table's figure: a launch that first stops the server holding them, the gates)
@@ -58,7 +61,7 @@ struct Options {
   int threads = 16;
   bool graphs = true;
   bool prefill_graphs = false;  // qwen38: prompt calls of fewer than 128 rows replay recorded graphs (--prefill-graphs)
-  bool prefill_owner_rows = false;  // qwen38, two cards: prompt calls by owner rows (--prefill-owner-rows)
+  bool prefill_owner_rows = false;  // qwen38, two cards: prompt calls by owner rows (--prefill-owner-rows); Qwen4: on unless named
   bool ple_ram = false;  // qwen38: the whole n-gram table read into host RAM at load (--ple-ram)
   bool ple_read_ahead = true;  // qwen38: the next prompt call's n-gram table rows read while this one runs (--ple-read-ahead)
 
@@ -66,7 +69,7 @@ struct Options {
   int prefill_chunk = 0;  // 0 = the arch's
   double prefill_stall_ms = 100;
   double prefill_part_ms = -1;  // -1 = the arch's
-  int prefill_merge = 16;  // qwen35: the waiting prompts one prefill call may carry; 1 = one each
+  int prefill_merge = 16;  // qwen35, qwen38: the waiting prompts one prefill call may carry; 1 = one each
   std::string prefill_attn = "auto";  // auto | exact | fast | int8 | int8-fast (auto kept: backends resolve it)
   std::string prefill_w4 = "a8";  // exact | dequant | a8
   int attn_tail = 2;  // qwen35 / llama prefill attention context splits: 1 = the last wave's work-groups, 2 = + calls under one wave, 0 = none
@@ -77,6 +80,9 @@ struct Options {
   std::string prefill_a8_keep;
   std::string prefill_a8_body = "auto";  // auto | slm | direct: qwen35 W4A8 prefill GEMM body
   std::string prefill_moe = "auto";  // qwen38: auto | w4a8 | w4a16 | w4a16-fast (auto: w4a8 on four cards and where one card's experts run the W4A8 blocks, else w4a16)
+  std::string w8_expert_act = "bf16";  // qwen38 int8 experts: bf16 | int8, their activations while reading the prompt
+  int dense_bytes = 1;  // qwen38: dense trunk and lm_head precision (1 = int8 per row, 2 = bf16)
+  std::string bf16_tensors;  // qwen38: comma-separated name parts; the int8 trunk matrices that hold one load as bf16
   std::string prefill_dense = "w8a8-row";  // qwen38
   // qwen38: auto | simd | xmx, the prompt attention's kernel (ModelOptions::qsa_prefill; auto = xmx where it is built:
   // int8 / int8-v4 KV at 6, 8 or 12 q heads per kv head on a card, or the split by tokens at one kv head and its 12),
@@ -90,6 +96,7 @@ struct Options {
   double kv_lend_park_s = 3600;  // qwen38: a parked prefix above the keep is dropped after this long (0 = never)
   std::string kv_lend_pressure = "kv";  // qwen38: kv | lru | idle (core:BatchConfig:lend_pressure)
   double kv_lend_grace_s = 60;  // qwen38: with idle, parked at least this long
+  std::string kv_admit = "full-speed";  // full-speed | pool: the KV a new request may fill beside running ones (core::BatchConfig::kv_admit_full_speed)
   std::string expert_exchange = "on";  // qwen38: the hot experts follow the decode traffic while serving (on|off)
   int expert_cache = -1;               // qwen38: the decode expert cache in the VRAM left after the warm-up: -1 auto, 0 off, N blobs
   double expert_cache_keep_gib = 1.0;  // qwen38: VRAM per card the expert cache leaves free
@@ -118,6 +125,7 @@ struct Options {
   int moe_cpu_min_rows = 1;
   int moe_cpu_min_cold = 2;
   int moe_cpu_timeout_ms = 500;
+  int wait_warm_s = 0;  // deepseek41, glm53: wait up to this long for the cold-expert warm read before serving (0 = no wait)
 
   // ---- drafters ----
   std::string mtp;  // qwen38: the MTP drafter checkpoint
@@ -145,7 +153,7 @@ struct Options {
   // drafter_wide: with seg_rows 16, one stream drafts 15 (a 16-row tree of drafter_tree_wide nodes, or a chain without
   // trees) after a verify that accepted this many drafts or more, else the table's pick (0 = the table only).
   // step_rows 0 = the model's default (qwen35 32; qwen38 16, on four cards 64 with the budget by stream count; qwen38
-  // on four cards also takes 128);
+  // on four cards also takes 128, on two cards with 8-bit experts 64);
   // step_rows_or(d) reads it
   int step_rows = 0;  // llama / flint run 8 at any setting above 8
   int step_rows_or(int def) const { return step_rows > 0 ? step_rows : def; }
@@ -178,6 +186,10 @@ struct Options {
   // chat prompt is a mark, and each slot keeps the snapshot its next turn continues from; 0 = the plain LRU store
   int pc_mark_last = 1;
   int pc_slot_reserve = 1;
+  // the KV store behind it: finished chats' caches in host RAM and on disk (core/kv_store.hpp, docs/kv-store.md)
+  std::string kv_store_dir;  // the store's folder; empty = no store
+  double kv_store_disk_gib = 800, kv_store_ram_gib = 64;
+  double kv_store_days = 14;  // days a chat stays after its last message
 
   // ---- image input ----
   int vision = 0;  // load the checkpoint's vision tower (qwen38); 0 = text only

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Host-only gate for the serving layer: the host sampler, the batch engine's step
 // loop over a CPU fake model (slot isolation, chunked prefill, stops, cancels, queueing), and the
 // HTTP server end to end over a real socket with the stub engine and with the batch engine.
@@ -7,6 +8,7 @@
 #include <chrono>
 #include <cmath>
 #include <functional>
+#include <future>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
@@ -31,7 +33,9 @@
 #include "xenithium/core/batch_engine.hpp"
 #include "xenithium/core/sampler.hpp"
 #include "xenithium/core/stub_engine.hpp"
+#include "xenithium/serve/stop.hpp"
 #include "xenithium/server/request_timings.hpp"
+#include "xenithium/serve/served_name.hpp"
 #include "xenithium/server/server.hpp"
 #include "xenithium/text/chat.hpp"
 #include "xenithium/text/json_constraint.hpp"
@@ -47,6 +51,7 @@
 #include <poll.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 namespace {
@@ -819,6 +824,7 @@ class FakeModel final : public core::StepModel {
     if (positions > static_cast<size_t>(held_pages_.at(static_cast<size_t>(s))) * kPage) ++errors, ++kv_misses;
   }
   std::vector<int> held_pages_;
+  std::function<void(int, int)> on_prefill;
   void prefill(int s, const int32_t *t, int n, int32_t next) override {
     if (!begun_.at(static_cast<size_t>(s)) || n < 1 || n > chunk_ || (pend_ && pend_slot_ != s) || in_pend_) ++errors;
     encode_inside(t, n, next);
@@ -837,6 +843,7 @@ class FakeModel final : public core::StepModel {
     if (!many_quiet_ && (pf_us_fixed > 0 || pf_us_row > 0)) std::this_thread::sleep_for(std::chrono::microseconds(pf_us_fixed + pf_us_row * n));
     if (const int once = pf_us_once.exchange(0); once > 0) std::this_thread::sleep_for(std::chrono::microseconds(once));
     pf_log.push_back({s, n, steps});
+    if (on_prefill) on_prefill(s, n);
   }
   bool prompt_logprobs() const override { return true; }
   void prefill_rows(int s, const int32_t *t, int n, int32_t next, const RowsFn &on_rows) override {
@@ -1099,6 +1106,7 @@ class FakeModel final : public core::StepModel {
     max_batch = std::max(max_batch, static_cast<int>(slots.size()));
     ++steps;
     if (step_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(step_us));
+    if (on_step) on_step();
   }
   void picks(int rows, int32_t *out) override {
     for (int i = 0; i < rows; ++i) out[i] = picks_.at(static_cast<size_t>(i));
@@ -1210,8 +1218,11 @@ class FakeModel final : public core::StepModel {
   // (conf_d + 1) and k x (conf_d + 1) + rest x 2 for every k; only an even k has a "recorded graph" (conf_replays),
   // so a verify of an odd k counts an error (a recording while serving); draft_probs per slot (drafts_of)
   int conf_d = 0, conf_verifies = 0;
+  int lookup_verify_rows = 0;  // > 0: advertise draftless lookup verify via conf_layouts(-1) when depth == 0
+  std::vector<int> b1_verify_rows;
   std::vector<std::vector<float>> probs_;
   std::vector<RowClasses> conf_layouts(int n) const override {
+    if (n == -1 && lookup_verify_rows >= 2) return {RowClasses{lookup_verify_rows, 0, tree ? 1 : 0}};
     if (conf_d <= 0 || n < 3 || draft_depth(n) != conf_d) return {};
     std::vector<RowClasses> set{{.b = conf_d + 1, .k = n, .b2 = conf_d + 1}};
     for (int k = 1; k < n; ++k) set.push_back({.b = conf_d + 1, .k = k, .b2 = 2});
@@ -1304,9 +1315,11 @@ class FakeModel final : public core::StepModel {
     full_verifies += rows == rows_max;
     wide_verifies += wide_d > 0 && segs.size() == 1 && rows > 8;
     ++verifies;
+    if (segs.size() == 1) b1_verify_rows.push_back(segs[0].rows);
     one_row_verifies += sr == 1;
     if (verify_us > 0) std::this_thread::sleep_for(std::chrono::microseconds(verify_us + verify_us_row * rows));
     ++steps;
+    if (on_step) on_step();
   }
   std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) override {
     if (on_accept) on_accept();
@@ -1352,8 +1365,8 @@ class FakeModel final : public core::StepModel {
   int verify_us = 0, verify_us_row = 0, one_row_verifies = 0, verifies = 0;
   double spec_cost(int n, int rows) const override { return verify_us > 0 ? verify_us + static_cast<double>(verify_us_row) * n * rows : 0; }
   int accepts = 0;
-  // called at the start of accept (the drafter pass after a verify) / first_drafts (after a prompt's call)
-  std::function<void()> on_accept, on_first_drafts;
+  // called at the start of accept (the drafter pass after a verify) / first_drafts (after a prompt's call) / end of step or verify
+  std::function<void()> on_accept, on_first_drafts, on_step;
   int errors = 0, steps = 0, prefills = 0, max_batch = 0;
   int pf_us_fixed = 0, pf_us_row = 0, step_us = 0;  // simulated time per prefill call / row / step
   LoopHold step_hold;  // passed at the start of a decode step or verify
@@ -1982,23 +1995,28 @@ void test_prefill_merge() {
       bc.log_interval_s = 0;
       bc.prefill_merge = 8;
       bc.prefill_part_ms = 1e-6;  // every call beside decoding in parts of one layer
+      core::SamplingParams p1;
+      p1.temperature = 0;
+      p1.max_tokens = 4000;
+      core::SamplingParams pm;
+      pm.temperature = 0;
+      pm.max_tokens = 10;
+      std::vector<std::vector<int32_t>> merged_prompts;
+      for (int i = 0; i < 3; ++i) merged_prompts.push_back(prompt_of(30 + i, 60 + 20 * i));
+      bool submitted = false, cancelled = false;
       core::BatchEngine e(fm, bc);
+      fm.on_step = [&] {
+        if (!submitted && fm.steps >= 3) {
+          submitted = true;
+          for (int i = 0; i < 3; ++i) e.submit(static_cast<uint64_t>(i + 2), std::move(merged_prompts[static_cast<size_t>(i)]), pm);
+        } else if (!cancelled && fm.merge_calls >= 1 && fm.steps_between_parts >= 4) {
+          cancelled = true;
+          e.cancel(3);
+        }
+      };
       Collect c;
       e.start(&c);
-      core::SamplingParams p;
-      p.temperature = 0;
-      p.max_tokens = 4000;
-      e.submit(1, prompt_of(0, 6), p);
-      for (int i = 0; i < 2000 && fm.steps < 3; ++i) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-      p.max_tokens = 10;
-      // the three prompts are queued while a decode step is held, so the loop takes all three in one iteration
-      fm.step_hold.arm();
-      const bool held = fm.step_hold.wait_held(std::chrono::seconds(10));
-      for (int i = 0; i < 3; ++i) e.submit(static_cast<uint64_t>(i + 2), prompt_of(30 + i, 60 + 20 * i), p);
-      fm.step_hold.release();
-      for (int i = 0; i < 5000 && fm.merge_calls < 1; ++i) std::this_thread::sleep_for(std::chrono::microseconds(200));
-      std::this_thread::sleep_for(std::chrono::milliseconds(6));  // a few parts in
-      e.cancel(3);
+      e.submit(1, prompt_of(0, 6), p1);
       {
         std::unique_lock<std::mutex> lk(c.mu);
         c.cv.wait_for(lk, std::chrono::seconds(20), [&] { return c.fin.count(2) && c.fin.count(4); });
@@ -2006,7 +2024,7 @@ void test_prefill_merge() {
       e.cancel(1);
       e.stop();
       const bool same = c.toks[2] == solo_of(30, 60, 10, depth) && c.toks[4] == solo_of(32, 100, 10, depth);
-      expect(held && fm.errors == 0 && fm.merge_stale == 0 && fm.merge_calls == 1 && fm.merge_members == 3 && fm.steps_between_parts > 0,
+      expect(fm.errors == 0 && fm.merge_stale == 0 && fm.merge_calls == 1 && fm.merge_members == 3 && fm.steps_between_parts > 0,
              tag + ": three prompts beside a decoding request share one call in parts (" + std::to_string(fm.steps_between_parts) + " decode steps between its parts, " +
                  std::to_string(fm.errors) + " errors)");
       expect(fm.merge_rushed == 1 && fm.split_aborts == 0 && same,
@@ -2291,6 +2309,55 @@ void test_batch_engine() {
     expect(ok && out[0] == out[1] && lk_steps[0] == 0 && lk_steps[1] > 0 && verifies[1] * 3 < verifies[0],
            "batch engine: lookup drafting on copied output: " + std::to_string(verifies[1]) + " verifies (off: " + std::to_string(verifies[0]) +
                "), " + std::to_string(lk_steps[1]) + " lookup steps, " + std::to_string(lk_acc[1]) + " lookup tokens accepted; output identical");
+  }
+  {
+    // zero-VRAM lookup speculation without a neural drafter (depth == 0, --mtp absent):
+    // default off when lookup == 0; when lookup == 4, RAM-REST + SAM + Token Recycling verify
+    // exact canonical B=1 rows in {1, 2, 3, 4, 5, 6, 8, 12, 16, 24, 32} with bit-exact output.
+    std::vector<int32_t> out[2];
+    int verifies[2] = {0, 0}, plain_steps[2] = {0, 0};
+    uint64_t lk_steps[2] = {0, 0}, lk_acc[2] = {0, 0};
+    bool ok = true, canon_ok = true;
+    for (int lk = 0; lk < 2; ++lk) {
+      FakeModel fm(1, 4096, 64, V);
+      fm.depth = 0;
+      fm.rows_max = 32;
+      fm.lookup_verify_rows = 32;
+      fm.copy_period = 40;
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      bc.lookup = lk ? 4 : 0;
+      bc.lookup_deep = true;
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 200;
+      p.ignore_eos = true;
+      e.submit(1, prompt_of(5, 40), p);
+      c.wait(1);
+      const core::Stats st = e.stats();
+      e.stop();
+      ok &= c.toks[1].size() == 200 && fm.errors == 0;
+      out[lk] = c.toks[1];
+      verifies[lk] = fm.verifies;
+      plain_steps[lk] = fm.steps;
+      lk_steps[lk] = st.lookup_steps;
+      lk_acc[lk] = st.lookup_accepted_tokens;
+      for (int r : fm.b1_verify_rows) {
+        bool hit = false;
+        for (int b : {1, 8, 12, 16, 24, 32})
+          if (b == r) hit = true;
+        canon_ok &= hit;
+      }
+    }
+    expect(ok && canon_ok && out[0] == out[1] && verifies[0] == 0 && plain_steps[0] == 199 && lk_steps[0] == 0 &&
+               verifies[1] > 0 && lk_steps[1] > 0 && lk_acc[1] >= 120 && verifies[1] * 4 < plain_steps[0],
+           "batch engine: draftless lookup speculation without --mtp: " + std::to_string(verifies[1]) + " verifies (plain steps: " +
+               std::to_string(plain_steps[0]) + "), " + std::to_string(lk_steps[1]) + " lookup steps, " + std::to_string(lk_acc[1]) +
+               " accepted; canonical zero-pad rows, output identical");
   }
   {
     // adaptive depth up to a whole 8-row verify (depth 7, the DFlash drafter's block). Drafts right except where
@@ -3405,6 +3472,7 @@ struct RecEngine final : core::Engine {
   core::StubEngine &stub;
   std::mutex mu;
   std::vector<std::pair<std::vector<int32_t>, int32_t>> got;  // (prompt, prefix_mark)
+  std::vector<std::string> session_ids;  // as submitted
   core::SteerParams steer;  // the last request's
   void start(core::EventSink *sink) override { stub.start(sink); }
   void stop() override { stub.stop(); }
@@ -3412,6 +3480,7 @@ struct RecEngine final : core::Engine {
     {
       std::lock_guard<std::mutex> lk(mu);
       got.push_back({prompt, p.prefix_mark});
+      session_ids.push_back(p.session_id);
       steer = p.steer;
     }
     stub.submit(id, std::move(prompt), p);
@@ -3419,6 +3488,8 @@ struct RecEngine final : core::Engine {
   void cancel(uint64_t id) override { stub.cancel(id); }
   core::Stats stats() const override { return stub.stats(); }
   const core::ModelInfo &model() const override { return stub.model(); }
+  std::vector<core::SessionInfo> sessions() const override { return stub.sessions(); }
+  bool delete_session(const std::string &id) override { return stub.delete_session(id); }
 };
 
 // A local http server for media URL cases: GET path -> body (404 otherwise), one connection at a time.
@@ -4437,10 +4508,14 @@ void test_cached_usage(const std::string &tokdir) {
   core::StubEngine stub(sc);
   Running r;
   start_server(r, stub, tok, chat.get());
-  auto details = [](const json::Value &u, const char *key) -> int {
+  int bad_source = 0;  // cache_source is "cards" with cached tokens (the stub's only level), else "none"
+  auto details = [&](const json::Value &u, const char *key) -> int {
     const json::Value *d = u.get_object(key);
     const json::Value *c = d ? d->get("cached_tokens") : nullptr;
-    return c && c->is_number() ? static_cast<int>(c->num) : -1;
+    const std::string *source = d ? d->get_string("cache_source") : nullptr;
+    const int n = c && c->is_number() ? static_cast<int>(c->num) : -1;
+    if (!source || *source != (n > 0 ? "cards" : "none")) ++bad_source;
+    return n;
   };
   const std::string body = "{\"messages\":[{\"role\":\"user\",\"content\":\"Tell me about the prefix cache and its tokens.\"}],\"max_tokens\":6,\"temperature\":0";
   int prompt = -1, cold = -2, warm = -2;
@@ -4478,6 +4553,7 @@ void test_cached_usage(const std::string &tokdir) {
     const int c = u ? details(*u, "input_tokens_details") : -2;
     expect(in > 1 && c == in - 1, "server: /v1/responses usage reports input_tokens_details.cached_tokens (" + std::to_string(c) + " of " + std::to_string(in) + ")");
   }
+  expect(bad_source == 0, "server: every usage names the cached tokens' source beside them (" + std::to_string(bad_source) + " wrong)");
 }
 
 // A prompt longer than the window with no max_tokens is a context-length error, not "max_tokens must be at least 1":
@@ -4772,6 +4848,10 @@ void test_server(const std::string &tokdir) {
     expect(st == 400, "server: max_tokens 0 answers 400");
     post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"model\":\"other\"}", &st);
     expect(st == 404, "server: an unknown model answers 404");
+    using xenithium::serve::names_model;
+    expect(names_model("blueshift", "blueshift") && names_model("xenithium", "blueshift") && names_model("blueshift", "xenithium") &&
+               !names_model("xenithium", "test-model") && !names_model("other", "blueshift"),
+           "server: the default model name and the engine's old name mean the same model, and no other");
     post(r.base + "/v1/completions", "{\"prompt\":\"x\",\"max_tokens\":5000}", &st);
     expect(st == 400, "server: prompt + max_tokens over max_model_len answers 400");
   }
@@ -5119,6 +5199,7 @@ void test_kv_lend_park() {
     bc.lend_park_s = park_s;
     bc.lend_pressure = pressure;
     bc.lend_grace_s = grace_s;
+    bc.kv_admit_full_speed = false;  // lend_pressure decides only under the pool rule
     core::BatchEngine e(fm, bc);
     Collect c;
     e.start(&c);
@@ -5282,6 +5363,7 @@ PcRun pc_run(bool cache, int slots, int pool_pages, int depth, int snap_cap, boo
   bc.prefix_fork_unshared = pol.fork;
   bc.prefix_mark_last = pol.last;
   bc.prefix_slot_reserve = pol.reserve;
+  bc.kv_admit_full_speed = false;  // the pool rule: a tight pool preempts
   core::BatchEngine e(fm, bc);
   Collect c;
   e.start(&c);
@@ -6282,7 +6364,8 @@ void test_console_status(const std::string &tokdir) {
     const json::Value *counts = v.get_object("histograms") ? v.get_object("histograms")->get_object("step_seconds") : nullptr;
     expect(s.status == 200 && str_at(v, {"schema"}) == "xenithium.stats/1" && prompt > 0 && computed > 0 && cached > 0 && computed + cached == prompt &&
                phases > 0 && counts && num_at(*counts, {"count"}) > 0 && v.get("decode_floor_ms")->is_null() && v.get("decode_floor_source")->is_null() &&
-               v.get_object("spec") != nullptr && v.get_object("prefix_cache") && v.get_object("prefix_cache")->get("host_gib")->is_null(),
+               v.get_object("spec") != nullptr && v.get_object("prefix_cache") && v.get_object("prefix_cache")->get("host_gib")->is_null() && !v.get("kv_store") &&
+               s.body.find("kv_store") == std::string::npos,
            "console: GET /xenithium/v1/stats: prompt tokens = computed + cached (" + std::to_string(prompt) + " = " + std::to_string(computed) + " + " +
                std::to_string(cached) + "), loop phases " + std::to_string(phases) + " s, decode steps in the histogram; the floor and the snapshots' host RAM null (stub)");
   }
@@ -6293,8 +6376,8 @@ void test_console_status(const std::string &tokdir) {
     expect(phases && m.body.find("xenithium:step_seconds_bucket{model_name=\"test-model\",le=\"0.001\"}") != std::string::npos &&
                m.body.find("xenithium:prompt_tokens_computed_total{model_name=\"test-model\"}") != std::string::npos &&
                m.body.find("vllm:prompt_tokens_total{model_name=\"test-model\"}") != std::string::npos &&
-               m.body.find("xenithium:decode_floor_seconds") == std::string::npos,
-           "console: /metrics adds the loop phases, the step histogram and the computed prompt tokens; the floor stays absent; vllm:* names unchanged");
+               m.body.find("xenithium:decode_floor_seconds") == std::string::npos && m.body.find("kv_store") == std::string::npos,
+           "console: /metrics adds the loop phases, the step histogram and the computed prompt tokens; the floor and the KV store (off) stay absent; vllm:* names unchanged");
   }
   {
     const json::Value v = json_of(raw_call(port, "GET", "/v1/models/test-model"));
@@ -6379,7 +6462,7 @@ void test_requests_log(const std::string &tokdir) {
   const json::Value &a = list->arr[0], &b = list->arr[1], &c = list->arr[2];
   const double usage_cached = num_at(first, {"usage", "prompt_tokens_details", "cached_tokens"});
   expect(str_at(a, {"id"}) == str_at(first, {"id"}) && str_at(a, {"client"}) == "127.0.0.1" && num_at(a, {"prompt_tokens"}) == num_at(first, {"usage", "prompt_tokens"}) &&
-             num_at(a, {"cached_tokens"}) == usage_cached && num_at(a, {"completion_tokens"}) == 6 && num_at(a, {"steps"}) > 0 && num_at(a, {"queue_ms"}) >= 0 &&
+             num_at(a, {"cached_tokens"}) == usage_cached && str_at(a, {"cache_source"}) == "none" && str_at(b, {"cache_source"}) == "cards" && num_at(a, {"completion_tokens"}) == 6 && num_at(a, {"steps"}) > 0 && num_at(a, {"queue_ms"}) >= 0 &&
              num_at(a, {"ttft_ms"}) >= num_at(a, {"queue_ms"}) && num_at(a, {"e2e_ms"}) >= num_at(a, {"ttft_ms"}) && str_at(a, {"finish"}) == "length" &&
              num_at(a, {"tokens_per_step"}) > 0,
          "console: a record carries the response id, the peer as client, the usage's tokens (cached " + std::to_string(usage_cached) + "), steps, times and finish");
@@ -6431,6 +6514,92 @@ void test_requests_log(const std::string &tokdir) {
       for (const json::Value &sl : slots->arr) ids_hidden &= sl.get("request_id")->is_null() && sl.get("client")->is_null();
   }
   expect(ticks >= 2 && ids_hidden && !saw_request, "console: a remote events client gets ticks without request ids or clients, and no request events");
+}
+
+// A chat's session_id: checked on the three endpoints, given to every choice, listed and deleted by the admin; the KV
+// store's figures and the full-speed KV size in the status, the stats and /metrics.
+void test_sessions(const std::string &tokdir) {
+  text::Tokenizer tok;
+  std::string err;
+  if (!tok.load(tokdir, err)) return;
+  const auto chat = text::open_chat_format("qwen38");
+  core::StubConfig sc = console_stub(tok, 1, 4);
+  sc.kv_pool_tokens = 1048576;
+  sc.kv_full_speed_tokens = 836800;
+  sc.kv_store = {.on = true, .ram_bytes = 5, .disk_limit = 7, .loads_disk = 3};
+  core::StubEngine stub(sc);
+  RecEngine rec(stub);
+  Running r;
+  const uint32_t outside = outside_ipv4();
+  start_server(r, rec, tok, chat.get(), 0, {}, 2, nullptr, 0, nullptr, [outside](xenithium::server::Config &cfg) {
+    if (outside) cfg.host = "0.0.0.0";
+  });
+  const int port = r.srv->port();
+  const std::string chat_path = "/v1/chat/completions", completion_path = "/v1/completions", responses_path = "/v1/responses";
+  const std::string chat_body = kChatBody + ",\"max_tokens\":4", completion_body = "{\"prompt\":\"hi there\",\"max_tokens\":4", responses_body = "{\"input\":\"hi there\",\"max_output_tokens\":4";
+  const auto call = [&](const std::string &path, const std::string &body, const std::string &session) {
+    return raw_call(port, "POST", path, {}, body + (session.empty() ? "" : ",\"session_id\":" + session) + "}");
+  };
+  const std::string named = "Caf\xC3\xA9/1 %", encoded = "Caf%C3%A9%2F1%20%25";
+  std::string longest;
+  for (int i = 0; i < 128; ++i) longest += "\xC3\xA9";  // 128 characters, 256 bytes
+  {
+    const int a = call(chat_path, chat_body + ",\"n\":2", "\"" + named + "\"").status, b = call(completion_path, completion_body, "\"c-1\"").status;
+    const int c = call(responses_path, responses_body, "\"" + longest + "\"").status, d = call(chat_path, chat_body, "null").status, e = call(completion_path, completion_body, "").status;
+    std::lock_guard<std::mutex> lk(rec.mu);
+    expect(a == 200 && b == 200 && c == 200 && d == 200 && e == 200 && rec.session_ids == std::vector<std::string>{named, named, "c-1", longest, "", ""},
+           "sessions: session_id reaches the engine from the chat (each of n choices), completions and responses bodies; null and absent = none");
+  }
+  std::string accepted;
+  for (const std::string &bad : {std::string("\"\""), "\"" + longest + "x\"", std::string("\"a\\u0007\""), std::string("\"a\\u007f\""), std::string("\"a\\u0085\""), std::string("5")})
+    for (const auto &[path, body] : {std::pair{chat_path, chat_body}, {completion_path, completion_body}, {responses_path, responses_body}}) {
+      const RawReply a = call(path, body, bad);
+      if (a.status != 400 || str_at(json_of(a), {"error", "param"}) != "session_id") accepted += path + " " + bad + " ";
+    }
+  expect(accepted.empty(), "sessions: an empty, a longer, a control-character and a non-string session_id get 400 (not: " + accepted + ")");
+  const std::string sessions = "/xenithium/v1/sessions";
+  {
+    const RawReply l = raw_call(port, "GET", sessions);
+    const json::Value v = json_of(l);
+    const json::Value *list = v.get_array("sessions");
+    const bool three = list && list->arr.size() == 3;
+    expect(l.status == 200 && str_at(v, {"schema"}) == "xenithium.sessions/1" && three && str_at(list->arr[0], {"id"}) == longest && str_at(list->arr[2], {"id"}) == named &&
+               str_at(list->arr[1], {"level"}) == "cards" && num_at(list->arr[1], {"tokens"}) > 4 && num_at(list->arr[1], {"branches"}) == 1 &&
+               num_at(list->arr[1], {"expires_at_ms"}) > num_at(list->arr[1], {"last_used_at_ms"}) && num_at(v, {"unnamed", "chats"}) == 2 && num_at(v, {"unnamed", "bytes"}) == 0 &&
+               num_at(v, {"store", "ram_bytes"}) == 5 && num_at(v, {"store", "disk_limit_bytes"}) == 7 && num_at(v, {"store", "loads_disk"}) == 3,
+           "sessions: the list has the named chats, the last used first, the unnamed ones as a sum, the store's figures (" + l.body + ")");
+  }
+  {
+    const RawReply h = raw_call(port, "HEAD", sessions), p = raw_call(port, "POST", sessions, {}, "{}"), d = raw_call(port, "DELETE", sessions),
+                   g = raw_call(port, "GET", sessions + "/c-1"), o = raw_call(port, "OPTIONS", sessions + "/c-1");
+    expect(h.status == 200 && h.body.empty() && p.status == 405 && d.status == 405 && g.status == 405 && o.status == 204 &&
+               o.head.find("Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS") != std::string::npos,
+           "sessions: HEAD answers the head only, other methods get 405, the CORS preflight allows DELETE");
+  }
+  if (outside) {
+    const RawReply g = raw_call(port, "GET", sessions, {}, {}, outside), d = raw_call(port, "DELETE", sessions + "/c-1", {}, {}, outside);
+    expect(g.status == 401 && d.status == 401, "sessions: a client that is not an admin gets 401 (" + std::to_string(g.status) + ", " + std::to_string(d.status) + ")");
+  }
+  {
+    const RawReply gone = raw_call(port, "DELETE", sessions + "/" + encoded), again = raw_call(port, "DELETE", sessions + "/" + encoded),
+                   none = raw_call(port, "DELETE", sessions + "/"), escape = raw_call(port, "DELETE", sessions + "/a%2"), cut = raw_call(port, "DELETE", sessions + "/a%zz");
+    const json::Value v = json_of(gone), left = json_of(raw_call(port, "GET", sessions));
+    expect(gone.status == 200 && str_at(v, {"schema"}) == "xenithium.sessions/1" && v.get("deleted") && v.get("deleted")->b && str_at(v, {"id"}) == named &&
+               again.status == 404 && str_at(json_of(again), {"error", "type"}) == "NotFoundError" && none.status == 404 && escape.status == 400 && cut.status == 400 &&
+               left.get_array("sessions")->arr.size() == 2 && num_at(left, {"unnamed", "chats"}) == 2,
+           "sessions: DELETE takes the percent-encoded id, then 404; an empty id 404, a bad escape 400 (" + gone.body + ")");
+  }
+  {
+    const json::Value st = json_of(raw_call(port, "GET", "/xenithium/v1/status")), stats = json_of(raw_call(port, "GET", "/xenithium/v1/stats"));
+    const std::string m = raw_call(port, "GET", "/metrics").body, log = raw_call(port, "GET", "/xenithium/v1/requests").body;
+    expect(num_at(st, {"kv", "full_speed_tokens"}) == 836800, "sessions: the status' kv has the full-speed size (" + json::dump(*st.get("kv")) + ")");
+    expect(num_at(stats, {"counters", "kv_store_loads_disk_total"}) == 3 && num_at(stats, {"kv_store", "ram_bytes"}) == 5 &&
+               m.find("xenithium:kv_store_loads_disk_total{model_name=\"test-model\"} 3") != std::string::npos &&
+               m.find("# TYPE xenithium:kv_store_ram_bytes gauge") != std::string::npos,
+           "sessions: the stats and /metrics carry the KV store's figures while it is on");
+    expect(log.find("cache_source") != std::string::npos && log.find("c-1") == std::string::npos && log.find("session") == std::string::npos,
+           "sessions: the requests log has the cache's source and no session id");
+  }
 }
 
 // timings_of on clocks made by hand (no server, no sleeps): the prompt time leaves the slot wait out, the decode rate
@@ -6653,6 +6822,27 @@ void test_events_stream(const std::string &tokdir) {
   expect(kept_ticks >= 2, "console: an events stream asked with Connection: close keeps ticking (" + std::to_string(kept_ticks) + " ticks in 0.9 s)");
 }
 
+// The bounded wait of a clean stop (SIGTERM): a drain that returns lets the server free, one that throws or that
+// outlasts the limit does not, and the late one returns at the limit, not when the drain ends.
+void test_stop_wait() {
+  namespace sv = xenithium::serve;
+  using ms = std::chrono::milliseconds;
+  std::atomic<bool> ran{false};
+  expect(sv::wait_idle([&] { ran = true; }, ms(2000)) == sv::StopWait::idle && ran, "stop wait: a drain that returns is idle");
+  std::string why;
+  expect(sv::wait_idle([] { throw std::runtime_error("queue wait failed"); }, ms(2000), &why) == sv::StopWait::failed && why == "queue wait failed",
+         "stop wait: a drain that throws is failed, with its message");
+  auto release = std::make_shared<std::promise<void>>();
+  auto ended = std::make_shared<std::promise<void>>();
+  std::future<void> ended_f = ended->get_future();
+  const auto t0 = std::chrono::steady_clock::now();
+  const sv::StopWait late = sv::wait_idle([gate = release->get_future().share(), ended] { gate.wait(); ended->set_value(); }, ms(100));
+  const double took = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+  expect(late == sv::StopWait::late && took >= 100 && took < 1500, "stop wait: a drain that hangs is late at the limit (" + std::to_string(took) + " ms)");
+  release->set_value();  // the hung drain's thread ends before the test does
+  ended_f.wait();
+}
+
 // Who is an admin on a loopback connection: a program of this machine, not whatever a loopback peer relays. A proxy's
 // forwarding header, a web page's Origin or a Host that is a DNS name takes the loopback right away; the admin token
 // still works; XEN_LOOPBACK_ADMIN=0 leaves the token as the only way.
@@ -6791,6 +6981,53 @@ void test_queue_auto(const std::string &tokdir) {
   const json::Value v = json_of(raw_call(r.srv->port(), "GET", "/xenithium/v1/status"));
   expect(num_at(v, {"slots"}) == 8 && num_at(v, {"queue", "limit"}) == 8 * srv::kQueuedPerSlot,
          "queue: auto on 8 slots is 64 waiting requests (" + std::to_string(num_at(v, {"queue", "limit"})) + ")");
+}
+
+// The error exit: an exception that a thread does not catch ends the process with status 1, after the cards' work and not
+// before it, and at the limit when a card hangs.
+void test_error_exit() {
+  namespace sv = xenithium::serve;
+  using ms = std::chrono::milliseconds;
+  // a child process; what it wrote to the pipe, its wait status, and how long it lived
+  const auto run = [](const std::function<void(int)> &body) {
+    int fd[2];
+    if (::pipe(fd) != 0) return std::tuple<std::string, int, double>{"no pipe", -1, 0};
+    const auto t0 = std::chrono::steady_clock::now();
+    const pid_t p = ::fork();
+    if (p == 0) {
+      ::close(fd[0]);
+      sv::install_error_exit();
+      body(fd[1]);
+      std::thread([] { throw std::runtime_error("test: an engine error (expected in this test)"); }).join();
+      std::_Exit(7);
+    }
+    ::close(fd[1]);
+    std::string got;
+    char c;
+    while (::read(fd[0], &c, 1) == 1) got += c;
+    ::close(fd[0]);
+    int status = 0;
+    ::waitpid(p, &status, 0);
+    return std::tuple{got, status, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count()};
+  };
+  const auto ended = [](int status) { return WIFEXITED(status) && WEXITSTATUS(status) == 1; };
+  {
+    const auto [got, status, took] = run([](int out) {
+      sv::set_error_drain([out] {
+        std::this_thread::sleep_for(ms(300));  // the copy in flight
+        (void)!::write(out, "done", 4);
+      }, ms(20000));
+    });
+    expect(got == "done" && ended(status), "error exit: the process ends after the cards' work (" + got + ", status " + std::to_string(status) + ")");
+  }
+  {
+    const auto [got, status, took] = run([](int) { sv::set_error_drain([] { std::this_thread::sleep_for(std::chrono::seconds(60)); }, ms(300)); });
+    expect(ended(status) && took >= 300 && took < 20000, "error exit: a card that hangs does not hold it (" + std::to_string(took) + " ms)");
+  }
+  {
+    const auto [got, status, took] = run([](int) {});
+    expect(ended(status), "error exit: no model, no wait");
+  }
 }
 
 // The drain endpoint: 202 with the deadline, new generation requests 503 + Retry-After, the running one finishes, a
@@ -7073,6 +7310,178 @@ void test_trace(const std::string &tokdir) {
          "trace: a level string and a non-object get 400; unknown fields are ignored; a body without streaming carries no trace");
 }
 
+void test_track_a_optimizations(const std::string &dir) {
+  // 1. batch_depths_parse + pf_coalesce_parse + conf::bin_logit resolution above q = 0.9
+  {
+    const auto caps = core::batch_depths_parse("1:8,2:7,4:6,8:5");
+    expect(caps.size() == 9 && caps[1] == 8 && caps[2] == 7 && caps[3] == 7 && caps[4] == 6 && caps[7] == 6 && caps[8] == 5,
+           "track-a: batch_depths_parse interpolates sparse batch caps (1:8,2:7,4:6,8:5)");
+    const auto pos = core::batch_depths_parse("7,5,3");
+    expect(pos.size() == 4 && pos[1] == 7 && pos[2] == 5 && pos[3] == 3,
+           "track-a: batch_depths_parse accepts positional list");
+    double ms = -1;
+    int min_n = -1;
+    core::pf_coalesce_parse([](const char *k) -> const char * {
+      return std::strcmp(k, "XEN_PF_COALESCE_MS") == 0 ? "15" : std::strcmp(k, "XEN_PF_COALESCE_MIN") == 0 ? "3" : nullptr;
+    }, ms, min_n);
+    expect(ms == 15.0 && min_n == 3, "track-a: pf_coalesce_parse parses valid window and min count");
+    const int b90 = core::conf::bin_logit(0.90f), b97 = core::conf::bin_logit(0.97f), b995 = core::conf::bin_logit(0.995f);
+    expect(b90 < b97 && b97 < b995 && core::conf::bin_logit(std::nanf("")) == 0,
+           "track-a: logit(q) bins resolve 0.90 < 0.97 < 0.995 and map NaN to bin 0");
+  }
+  // 2. Cohort prefill draining: 4 prompts submitted together finish prefilling without split parts or interleaved
+  //    decode, then enter lockstep N=4 decode with identical greedy outputs to legacy mode.
+  {
+    constexpr int V = 256;
+    std::vector<int32_t> out_legacy[4], out_cohort[4];
+    int split_calls_legacy = 0, split_calls_cohort = 0, prefill_calls_cohort = 0, max_batch_cohort = 0;
+    for (int mode = 0; mode < 2; ++mode) {
+      FakeModel fm(4, 512, 32, V);
+      fm.split_layers = 8;
+      fm.pf_us_fixed = 1000;
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      bc.prefill_stall_ms = 0;
+      bc.prefill_part_ms = 1e-6;  // legacy mode slices reqs 1..3 once req 0 finishes; cohort mode keeps all 4 whole
+      bc.prefill_cohort = mode == 1;
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 12;
+      for (int i = 0; i < 4; ++i) {
+        std::vector<int32_t> pr(32);
+        for (size_t j = 0; j < pr.size(); ++j) pr[j] = 10 + static_cast<int32_t>((i * 17 + j) % 100);
+        e.submit(static_cast<uint64_t>(i + 1), std::move(pr), p);
+      }
+      expect(c.wait(4, 15.0), mode == 0 ? "track-a: legacy 4-stream batch completes" : "track-a: cohort 4-stream batch completes");
+      e.stop();
+      if (mode == 0) split_calls_legacy = fm.split_begins;
+      else {
+        split_calls_cohort = fm.split_begins;
+        prefill_calls_cohort = fm.prefills;
+        max_batch_cohort = fm.max_batch;
+      }
+      for (int i = 0; i < 4; ++i) (mode == 0 ? out_legacy[i] : out_cohort[i]) = c.toks[static_cast<uint64_t>(i + 1)];
+    }
+    bool same = true;
+    for (int i = 0; i < 4; ++i) same &= out_legacy[i] == out_cohort[i] && out_cohort[i].size() == 12;
+    expect(same && split_calls_legacy > 0 && split_calls_cohort == 0 && prefill_calls_cohort == 4 && max_batch_cohort == 4,
+           "track-a: cohort prefill drains all 4 prompts whole (0 split calls vs " + std::to_string(split_calls_legacy) +
+               " legacy) and decodes at batch 4 with bit-identical greedy output");
+  }
+  // 2b. Cohort prefill starvation guard (P1-2): newly arriving short prompts (id > cohort_max_id_) must not
+  //     jump ahead of a longer cohort member and hold already-prefilled decoders indefinitely.
+  {
+    constexpr int V = 256;
+    FakeModel fm(4, 512, 16, V);
+    core::BatchConfig bc;
+    bc.eos_ids = {0};
+    bc.log_interval_s = 0;
+    bc.prefill_cohort = true;
+    core::BatchEngine e(fm, bc);
+    Collect c;
+    core::SamplingParams p;
+    p.temperature = 0;
+    p.max_tokens = 8;
+    bool injected = false;
+    fm.on_prefill = [&](int, int n) {
+      if (!injected && n == 8) {
+        injected = true;
+        e.submit(3, {31, 32, 33, 34}, p);
+        e.submit(4, {41, 42, 43, 44}, p);
+      }
+    };
+    e.start(&c);
+    std::vector<int32_t> long_pr(64);
+    for (size_t j = 0; j < long_pr.size(); ++j) long_pr[j] = 50 + static_cast<int32_t>(j % 80);
+    e.submit(1, {11, 12, 13, 14, 15, 16, 17, 18}, p);
+    e.submit(2, std::move(long_pr), p);
+    expect(c.wait(4, 15.0), "track-a: cohort + arriving short prompts all complete");
+    e.stop();
+    bool cohort_first = fm.pf_log.size() == 7 && fm.pf_log[0].n == 8 && fm.pf_log[0].steps_before == 0;
+    for (size_t k = 1; k <= 4 && cohort_first; ++k) cohort_first &= fm.pf_log[k].n == 16 && fm.pf_log[k].steps_before == 0;
+    cohort_first &= fm.pf_log.size() == 7 && fm.pf_log[5].n == 4 && fm.pf_log[5].steps_before >= 1 && fm.pf_log[6].n == 4 && fm.pf_log[6].steps_before >= 1;
+    expect(cohort_first, "track-a: cohort finishes long member and enters decode before newly arrived short prompts prefill");
+  }
+  // 3. Batch-aware depth cap + confidence early-stop trim + logit(q) conf_rows + wide_depth cap: lossless output parity
+  {
+    constexpr int V = 256;
+    std::vector<int32_t> ref_out, opt_out;
+    int max_seg_capped = 0;
+    for (int mode = 0; mode < 2; ++mode) {
+      FakeModel fm(4, 512, 32, V);
+      fm.rows_max = 16;
+      fm.depth = 6;
+      fm.wide_d = 15;
+      fm.wide_f = 1;
+      fm.conf_d = 3;
+      core::BatchConfig bc;
+      bc.eos_ids = {0};
+      bc.log_interval_s = 0;
+      bc.adaptive_depth = true;
+      bc.depth_hold = 4;  // exercises P2-3 (hold <= 8 grace steps on request reset)
+      bc.conf_rows = mode == 1;
+      bc.conf_logit_bins = mode == 1;
+      bc.depth_reset_on_new_req = mode == 1;
+      if (mode == 1) {
+        bc.batch_depth_cap = core::batch_depths_parse("1:4,2:3,4:2");
+        bc.draft_conf_cut = 0.5f;
+      }
+      core::BatchEngine e(fm, bc);
+      Collect c;
+      e.start(&c);
+      core::SamplingParams p;
+      p.temperature = 0;
+      p.max_tokens = 24;
+      e.submit(1, {11, 22, 33, 44, 55, 66}, p);
+      expect(c.wait(1, 10.0), mode == 0 ? "track-a: ref spec completes" : "track-a: batch-cap + conf-cut spec completes");
+      e.stop();
+      if (mode == 1) max_seg_capped = fm.max_seg_rows;
+      (mode == 0 ? ref_out : opt_out) = c.toks[1];
+    }
+    expect(ref_out == opt_out && opt_out.size() == 24 && max_seg_capped <= 5,
+           "track-a: batch depth cap (including wide_depth) + confidence early-stop + logit bins keep exact greedy output (max_seg=" +
+               std::to_string(max_seg_capped) + ")");
+  }
+  // 4. Upstream 2421f2f per-request timings (unit + HTTP chat/completions)
+  {
+    using clock = std::chrono::steady_clock;
+    xenithium::server::RequestClock rc;
+    const auto t0 = clock::now();
+    rc.submitted = t0;
+    rc.first_token = t0 + std::chrono::milliseconds(50);
+    rc.last_token = t0 + std::chrono::milliseconds(250);
+    rc.queue_s = 0.010;
+    rc.prompt_tokens = 100;
+    rc.cached_tokens = 20;
+    rc.completion_tokens = 21;
+    rc.choices_with_tokens = 1;
+    rc.drafted_tokens = 30;
+    rc.accepted_tokens = 15;
+    const auto t = xenithium::server::timings_of(rc);
+    expect(t && t->cached_tokens == 20 && t->computed_prompt_tokens == 80 && std::fabs(t->prompt_ms - 40.0) < 0.5 &&
+               std::fabs(t->decode_tokens_per_s - 100.0) < 0.5 && t->drafts && t->drafts->drafted_tokens == 30 && t->drafts->accepted_tokens == 15,
+           "track-a: request timings_of computes cache/prompt/predicted/draft rates accurately");
+    text::Tokenizer tok;
+    std::string err;
+    if (tok.load(dir, err)) {
+      const auto chat = text::open_chat_format("qwen38");
+      core::StubConfig sc = console_stub(tok, 1, 1);
+      sc.prefix_cache = false;
+      core::StubEngine stub(sc);
+      Running r;
+      start_server(r, stub, tok, chat.get());
+      int st = 0;
+      const json::Value body = post(r.base + "/v1/chat/completions", kChatBody + ",\"max_tokens\":4}", &st);
+      expect(st == 200 && num_at(body, {"timings", "predicted_n"}) == 4 && num_at(body, {"timings", "prompt_n"}) > 0,
+             "track-a: /v1/chat/completions body carries top-level timings matching usage");
+    }
+  }
+}
+
 // A prompt naming images (ids >= the vocabulary) has them encoded before its prefill calls
 // (StepModel::prefill_inputs_*): in parts between decode steps while another request decodes, whole when nothing does,
 // dropped on a cancel; outputs as the same prompt alone on a model without the work ahead.
@@ -7212,18 +7621,22 @@ int main() {
   test_console_status(dir);
   test_console_plan_floor(dir);
   test_requests_log(dir);
+  test_sessions(dir);
   test_request_timings_math();
   test_timings(dir);
   test_events_stream(dir);
   test_drain(dir);
+  test_stop_wait();
   test_loopback_admin(dir);
   test_bearer_backoff(dir);
   test_queue_auto(dir);
   test_media_client_left(dir);
   test_media_deadline(dir);
+  test_error_exit();
   test_api_keys(dir);
   test_trace(dir);
   test_sse_keepalive(dir);
+  test_track_a_optimizations(dir);
   test_connection_limits(dir);
   test_early_refusals(dir);
   std::filesystem::remove_all(dir);

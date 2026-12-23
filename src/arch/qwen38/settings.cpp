@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the qwen38 arch's settings profile (src/arch/qwen38/serve.cpp reads the options).
 #include "xenithium/arch/qwen38/settings.hpp"
 
@@ -18,11 +19,16 @@ constexpr double kOneDnnMinChunk = 2048;
 // More slots than this need four cards.
 constexpr double kTwoCardMaxSlots = 16;
 
+// 128-row steps need four cards. 64-row steps take four cards, or two with 8-bit experts (the model knows its
+// checkpoint's experts and refuses the int4 ones on two cards at load).
 bool wide_step_rows_two_cards(const st::View &v) {
-  const std::string_view rows = v.get("XEN_STEP_ROWS");
-  return (rows == "64" || rows == "128") && v.get("XEN_Q38_TP") != "4";
+  const std::string_view rows = v.get("XEN_STEP_ROWS"), tp = v.get("XEN_Q38_TP");
+  return (rows == "128" && tp != "4") || (rows == "64" && tp != "4" && tp != "2");
 }
-std::string wide_step_rows_text(const st::View &v) { return std::string(v.get("XEN_STEP_ROWS")) + "-row steps need four cards: XEN_Q38_TP 4"; }
+std::string wide_step_rows_text(const st::View &v) {
+  if (v.get("XEN_STEP_ROWS") == "128") return "128-row steps need four cards: XEN_Q38_TP 4";
+  return "64-row steps need four cards, or two with FP8 / int8 experts: XEN_Q38_TP 4 or 2";
+}
 
 std::vector<st::Rule> option_rules() {
   const st::Condition any_drafter = st::any_of({st::set("XEN_MTP"), st::set("XEN_DRAFTER_MODEL")});
@@ -124,7 +130,7 @@ st::Profile settings_profile(const model::ModelConfig *cfg) {
   using C = st::Capability;
   p.has = {C::moe_runtime_cards, C::expert_tiering, C::moe_numerics, C::lm_head_formats, C::qsa_prompt, C::layer_pipeline, C::block_drafter, C::two_drafters,
            C::draft_trees, C::draft_scheduling, C::onednn_prefill, C::vision, C::kv_lend, C::yarn, C::step_graphs, C::int4_prefill_numerics};
-  p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_CONF_ROWS", "XEN_STEERING", "XEN_TP_SPLIT", "XEN_KV_V4_CENTRE"};
+  p.reads = {"XEN_MTP", "XEN_DRAFTER_FEATURE", "XEN_CONF_ROWS", "XEN_STEERING", "XEN_TP_SPLIT", "XEN_KV_V4_CENTRE", "XEN_PREFILL_MERGE"};
   p.setup_key = "XEN_Q38_TP";
   p.max_context = kernels::kQsaMaxTokens;  // the attention kernels' limit
   p.narrow = {
@@ -139,6 +145,10 @@ st::Profile settings_profile(const model::ModelConfig *cfg) {
   if (cfg) {
     const Config c = Config::parse(*cfg);
     p.max_hot = static_cast<int64_t>(c.layers) * c.experts;  // every layer is a MoE layer (XEN_HOT counts over all)
+    if (c.family == Config::Family::qwen4) {  // Flash-Next's decode sums are fp32 only
+      p.reads.push_back("XEN_WIRE");
+      p.narrow.push_back({.key = "XEN_WIRE", .without = {"int8"}, .why = "the int8 wire is built for the dense 27B (bf16 or fp32 here)"});
+    }
   }
   return p;
 }

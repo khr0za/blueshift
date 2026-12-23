@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the QSA prefill attention on integer XMX (qsa_pf_xmx.hpp) for int8 / int8-v4 KV at G = 6, 8 or 12 q heads
 // per kv head.
 //

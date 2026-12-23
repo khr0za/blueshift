@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the catalog's "Speculative decoding" settings: the drafters and how they draft.
 // One entry per setting: the field it fills, its bounds and its description (the help panel and the docs row of
 // docs/server-env.md); the default is the field's initialiser.
@@ -7,18 +8,18 @@ namespace xenithium::settings::entries {
 
 namespace {
 
-constexpr std::string_view kMtpWords[] = {"self"};
+constexpr std::string_view kMtpWords[] = {"self", "dspark", "dspark-bf16", "dspark-exhaustive"};  // dspark*: inkling2's pack drafter
 constexpr Choice kMtpNames[] = {{"", "off"}, {"self", "the model's own MTP layer"}};
 constexpr Choice kDrafterModelNames[] = {{"", "MTP layer"}};
 constexpr Choice kDrafterFeatureChoices[] = {{"stream-mean"}, {"attention-input"}};
 constexpr Choice kDrafterMtpFromChoices[] = {{"0", "DFlash alone"}, {"5"}, {"9"}, {"13"}};
 constexpr Choice kDrafterDeferChoices[] = {{"0", "off"}, {"32"}, {"64"}, {"128"}};
 constexpr Choice kDrafterCutChoices[] = {{"0", "off"}, {"0.01"}, {"0.02"}, {"0.05"}};
-constexpr Choice kDrafterTreeChoices[] = {{"0", "off"}, {"3"}, {"5"}, {"7"}};
+constexpr Choice kDrafterTreeChoices[] = {{"0", "off"}, {"3"}, {"5"}, {"7"}, {"8"}};
 constexpr Choice kDrafterTreeSeqsChoices[] = {{"1"}, {"2"}, {"4"}};
 constexpr Choice kDrafterTreeNoiseChoices[] = {{"auto"}, {"on"}, {"off"}};
 constexpr Choice kStepRowsChoices[] = {{"0", "the model's (qwen35 32; qwen38 16, 64 on four cards)"}, {"32", "32 (8 for llama / flint)"},
-    {"16", "16 (8 for llama / flint)"}, {"8", "8 (slots <= 8)"}, {"64", "64 (qwen38, four cards)"}, {"128", "128 (qwen38, four cards, many agents)"}};
+    {"16", "16 (8 for llama / flint)"}, {"8", "8 (slots <= 8)"}, {"64", "64 (qwen38: four cards, or two with 8-bit experts)"}, {"128", "128 (qwen38, four cards, many agents)"}};
 constexpr Choice kSegRowsChoices[] = {{"16", "16 (16-block drafter; the default)"}, {"8", "8 (8-block drafter)"}};
 constexpr Choice kDraftDepthsChoices[] = {{"", "built-in table (7,7,4,3,1,1,1,1)"}, {"15,7,4,3"}, {"15,7"}, {"7,3"}};
 constexpr Choice kDrafterWideChoices[] = {{"0", "off"}, {"5"}, {"7"}};
@@ -36,7 +37,8 @@ constexpr Setting kEntries[] = {
      .brief = "qwen38: the MTP drafter checkpoint for speculative decoding. It guesses several tokens and the model checks them in one step.\n"
          "\n"
          "`empty`  off\n"
-         "`self`  the MTP layer in the model's own checkpoint (Qwen4-35B-A3B ships one)\n"
+         "`self`  the MTP layer in the model's own checkpoint (Qwen4-35B-A3B ships one); glm53: its block-45 sidecar in the model folder's `mtp`\n"
+         "`dspark`  inkling2: the pack's DSpark drafter (also `dspark-bf16`, `dspark-exhaustive`)\n"
          "\n"
          "Gives: + decode speed at 1-2 streams.\n"
          "Takes: - decode speed from about 4 streams (the checks crowd the step), - VRAM: about 0.7 GiB per card, taken from the hot experts.\n"
@@ -137,7 +139,7 @@ constexpr Setting kEntries[] = {
          "Takes: - nothing.\n"
          "Output: the same."},
     {.key = "XEN_DRAFTER_TREE", .flag = "--drafter-tree", .label = "DFlash draft tree", .group = Group::speculative, .kind = Kind::integer,
-     .bounds = {.lo = 0, .hi = 7, .choices = kDrafterTreeChoices}, .bind = bind<&serve::Options::drafter_tree>(), .unit = "nodes", .value_hint = "N",
+     .bounds = {.lo = 0, .hi = 8, .choices = kDrafterTreeChoices}, .bind = bind<&serve::Options::drafter_tree>(), .unit = "nodes", .value_hint = "N",
      .needs = {Capability::draft_trees},
      .brief = "With a block drafter: guess a small tree of alternatives (up to this many guesses) instead of one line, and keep the longest branch the "
          "model agrees with. Greedy and sampled requests.\n"
@@ -192,7 +194,7 @@ constexpr Setting kEntries[] = {
          "\n"
          "`0`  the default: the model's. 32 on qwen35. qwen38: 64 on four cards, 16 on one or two\n"
          "`128`  qwen38 on four cards only: 48 and more streams guess in one 128-row step\n"
-         "`64`  qwen38 on four cards only: 9 and more streams guess deeper in one 64-row step\n"
+         "`64`  qwen38 on four cards: 9 and more streams guess deeper in one 64-row step. On two cards: FP8 / int8 experts only\n"
          "`32`  6-16 streams guess deeper in one wider step\n"
          "`16`  narrow steps\n"
          "`8`  every step on the 8-row kernels; needs `XEN_SLOTS` 8 or fewer\n"
@@ -377,6 +379,87 @@ constexpr Setting kEntries[] = {
         "off by default.<br><br>Gives: + decode speed with several streams: fewer launches and a shorter host gap between steps. A low "
         "single-digit gain in steps per second (2 x Arc B60, 1-4 streams); a step of more than 16 sequences or 16 rows a sequence runs as "
         "without.<br>Output: the same as without (the batched accept writes the same bytes; `xenithium-test-tqsa-accept` compares them)."},
+    {.key = "XEN_DEPTH_RESET", .label = "Reset depth on new lone request", .group = Group::speculative, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment,
+     .brief = "With `XEN_ADAPTIVE_DEPTH` on at one stream, reset the adaptive draft depth to full depth when a new single request starts instead of carrying the previous request's lowered depth.\n"
+         "\n"
+         "`1` or empty  on (the default)\n"
+         "`0`  off: keep the previous lone request's depth\n"
+         "\n"
+         "Output: the same."},
+    {.key = "XEN_DEPTH_HOLD", .label = "Adaptive depth hold steps", .group = Group::speculative, .kind = Kind::integer,
+     .bounds = {.lo = 1, .empty_ok = true}, .unit = "steps", .delivery = Delivery::environment,
+     .brief = "Minimum speculative steps at one stream count between two adaptive draft depth changes. Empty: 32.\n"
+         "\n"
+         "Output: the same."},
+    {.key = "XEN_DEPTH_MARGIN", .label = "Adaptive depth switch margin", .group = Group::speculative, .kind = Kind::real,
+     .bounds = {.lo = 0, .hi = 1, .empty_ok = true}, .delivery = Delivery::environment,
+     .brief = "Relative expected-rate improvement another draft depth must beat the current depth by before adaptive depth switches. Empty: 0.10.\n"
+         "\n"
+         "Output: the same."},
+    {.key = "XEN_DEPTH_EXPLORE", .label = "Adaptive depth explore cadence", .group = Group::speculative, .kind = Kind::integer,
+     .bounds = {.lo = 0, .empty_ok = true}, .unit = "steps", .delivery = Delivery::environment,
+     .brief = "Speculative step cadence at which adaptive depth probes full depth so higher positions stay measured. `0` turns exploration off. Empty: 16.\n"
+         "\n"
+         "Output: the same."},
+    {.key = "XEN_BATCH_DEPTHS", .label = "Batch-aware draft depth caps", .group = Group::speculative, .kind = Kind::text,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment,
+     .brief = "Optional per-batch upper caps on speculative draft depth, written as `N:D` pairs (`1:8,2:7,4:6,8:5`) or a positional comma list (`7,7,5,4`). Empty: use the model table unchanged.\n"
+         "\n"
+         "Output: the same."},
+    {.key = "XEN_DRAFT_CONF_CUT", .label = "Chain draft confidence cutoff", .group = Group::speculative, .kind = Kind::real,
+     .bounds = {.lo = 0, .hi = 1, .empty_ok = true, .hi_open = true}, .delivery = Delivery::environment,
+     .brief = "When above `0`, trim trailing chain drafts from the first draft whose drafter probability falls below this threshold before verification. Empty or `0`: off.\n"
+         "\n"
+         "Output: the same."},
+    {.key = "XEN_CONF_LOGIT_BINS", .label = "Logit-spaced confidence bins", .group = Group::speculative, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment,
+     .brief = "With `XEN_CONF_ROWS` on, bin drafter probabilities on `logit(q)` (16 bins over [-4, 9]) instead of 10 linear bins for finer resolution above `q = 0.9`.\n"
+         "\n"
+         "`1` or empty  on (the default)\n"
+         "`0`  off: use linear bins\n"
+         "\n"
+         "Output: the same."},
+    // GLM-5.3-Flash / DeepSeek-V4.1-Flash (IQ experts)
+    {.key = "XEN_MTP_BATCH_DEPTH", .label = "Batched MTP depth (GLM-5.3)", .group = Group::speculative, .kind = Kind::integer,
+     .bounds = {.lo = 0, .hi = 2, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the MTP drafter and 2 or more slots: how many tokens the drafter guesses for each stream while several streams "
+         "generate. Empty: the engine picks 0, 1 or 2 for each stream count from its step times. 1 or 2: always that many. 0: no guesses while "
+         "several streams generate, and one drafter state for all slots.\n"
+         "\n"
+         "Takes: - VRAM: with a value other than 0, each slot keeps its own drafter cache and KDA copy, so fewer experts fit in VRAM."},
+    {.key = "XEN_MTP_GRAPH", .label = "MTP draft graphs (GLM-5.3)", .group = Group::speculative, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the MTP drafter: the launches of a draft call run as one recorded graph per card. On by default; `0`: eager "
+         "launches."},
+    {.key = "XEN_MTP_NORM_FUSE", .label = "MTP fused norms (GLM-5.3)", .group = Group::speculative, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the MTP drafter: in a draft call, the drafting segments' last-row norms run as one launch and a block's two input "
+         "norms as one grid. The same sums in the same order. On by default; `0`: the single launches."},
+    {.key = "XEN_DSPARK_MARKOV_TOPK", .label = "DSpark Markov top-K prefilter (DeepSeek-V4.1)", .group = Group::speculative, .kind = Kind::integer,
+     .bounds = {.lo = 0, .hi = 1024, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash DSpark drafter: prefilter Markov scoring to the top candidate tiles per card. `0` or empty: score the full local "
+         "vocabulary. `1`: 1,024 tokens per card (64 tiles). Above `1`: token count rounded up to 16-token tiles, up to 1,024."},
+    {.key = "XEN_DSPARK_BEAM_TREE", .label = "DSpark Markov beam tree nodes (DeepSeek-V4.1)", .group = Group::speculative, .kind = Kind::integer,
+     .bounds = {.lo = 0, .hi = 16, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash DSpark drafter at one stream: expand an M=4 prefiltered Markov beam into a compact tree with native ancestor "
+         "bitmasks. `0` or empty: off. `1`: 16 nodes. `2`..`16`: maximum tree nodes including the root."},
+    {.key = "XEN_DSPARK_VARLEN", .label = "DSpark rows by draft confidence (DeepSeek-V4.1)", .group = Group::speculative, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash DSpark drafter: verify only the drafts worth a row, without padding every stream to the same width, and size the "
+         "drafts by online NNLS cost. At one stream: the drafts that confidence keeps. With several streams: each stream gets rows by its drafts' "
+         "confidence. On PP2 x TP4 the two halves keep one row count, and lookup drafts (`XEN_LOOKUP`) share the rows. `XEN_DRAFT_DEPTHS` fixes "
+         "that count. Without it, the engine picks the count with the most expected tokens per ms. `0`: equal padded rows. `1`: on. Empty: on with more than one slot, tree drafts or `XEN_STEP_ROWS` above 32."},
+    {.key = "XEN_MOE_SPEC_BUDGET", .label = "MoE-Spec per-layer expert budget (DeepSeek-V4.1)", .group = Group::speculative, .kind = Kind::integer,
+     .bounds = {.lo = 0, .hi = 512, .empty_ok = true}, .delivery = Delivery::environment, .output = Output::numerics, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash opt-in MoE-Spec budgeting for multi-token decode and speculative verification (`rows >= 2`). Pins row 0 experts "
+         "with infinite priority, keeps only the top `B` experts by aggregate router weight sum per layer, skips dropped experts in route compaction, "
+         "and renormalizes remaining row weights. `0` or empty: off (bit-exact)."},
+    {.key = "XEN_MOE_ASET_TOPP", .label = "ASET dynamic top-p tail-expert skipping (DeepSeek-V4.1)", .group = Group::speculative, .kind = Kind::real,
+     .bounds = {.lo = 0, .hi = 1, .empty_ok = true}, .delivery = Delivery::environment, .output = Output::numerics, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash opt-in ASET dynamic top-p tail-expert skipping in the ESIMD router. Sorts each row's selected expert weights "
+         "descending, keeps at least 4 experts, drops trailing tail experts once cumulative mass reaches `XEN_MOE_ASET_TOPP`, and renormalizes kept "
+         "weights. `0` or empty (or `1`): off (bit-exact)."},
 };
 
 }  // namespace

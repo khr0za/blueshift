@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/server/server.hpp"
 
 #include <arpa/inet.h>
@@ -16,6 +17,7 @@
 #include <atomic>
 #include <cctype>
 #include <cerrno>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cmath>
@@ -36,6 +38,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "xenithium/core/prefix_anchor.hpp"
 #include "xenithium/server/alerts.hpp"
 #include "xenithium/server/api_keys.hpp"
 #include "xenithium/server/engine_api.hpp"
@@ -44,6 +47,7 @@
 #include "xenithium/server/request_log.hpp"
 #include "xenithium/server/request_timings.hpp"
 #include "xenithium/server/responses.hpp"
+#include "xenithium/serve/served_name.hpp"
 #include "xenithium/text/json_constraint.hpp"
 #include "xenithium/util/env.hpp"
 #include "xenithium/util/failure_backoff.hpp"
@@ -85,6 +89,8 @@ constexpr auto kLinger = std::chrono::seconds(2);
 constexpr size_t kTextOnlyBodyBytes = size_t{16} << 20;
 constexpr std::string_view kBearer = "Bearer ";
 constexpr std::string_view kConsolePrefix = "/xenithium/v1/";
+constexpr std::string_view kSessionPrefix = "sessions/";  // after it: DELETE's session id
+constexpr size_t kSessionIdMaxChars = 128;
 
 // A connection's peer: its address as text and whether it is this machine (127.0.0.0/8, ::1, ::ffff:127.x.x.x).
 struct Peer {
@@ -153,6 +159,23 @@ std::optional<long long> query_int(std::string_view query, std::string_view key,
     return v;
   }
   return std::nullopt;
+}
+
+// A path part with its %XX escapes resolved; nullopt on a bad escape.
+std::optional<std::string> percent_decode(std::string_view s) {
+  std::string out;
+  for (size_t i = 0; i < s.size(); ++i) {
+    if (s[i] != '%') {
+      out += s[i];
+      continue;
+    }
+    unsigned v = 0;
+    const char* const digits = s.data() + i + 1;
+    if (i + 2 >= s.size() || std::from_chars(digits, digits + 2, v, 16).ptr != digits + 2) return std::nullopt;
+    out += static_cast<char>(v);
+    i += 2;
+  }
+  return out;
 }
 
 // `n` random hex digits from the kernel (getrandom). The ids name requests and tool calls; a seeded mt19937_64 can be
@@ -236,6 +259,28 @@ bool read_bool(const Value& req, const char* key, bool& out, ApiError& err) {
     return false;
   }
   out = v->b;
+  return true;
+}
+
+// `session_id` (an extension): the chat a request belongs to, 1 to 128 characters without control characters. A message
+// about it never repeats it: ids stay out of the logs.
+bool read_session_id(const Value& r, std::string& out, ApiError& err) {
+  const Value* v = r.get("session_id");
+  if (!v || v->is_null()) return true;
+  bool ok = v->is_string();
+  size_t chars = 0;
+  if (ok)
+    for (size_t i = 0; i < v->str.size(); ++i) {  // valid UTF-8 (the JSON parser refuses other bytes)
+      const auto b = static_cast<unsigned char>(v->str[i]);
+      const bool c1 = b == 0xC2 && static_cast<unsigned char>(v->str[i + 1]) < 0xA0;  // U+0080..U+009F
+      if (b < 0x20 || b == 0x7F || c1) ok = false;
+      if ((b & 0xC0) != 0x80) ++chars;
+    }
+  if (!ok || chars < 1 || chars > kSessionIdMaxChars) {
+    err = {400, "session_id must be a string of 1 to " + std::to_string(kSessionIdMaxChars) + " characters without control characters", "BadRequestError", "session_id"};
+    return false;
+  }
+  out = v->str;
   return true;
 }
 
@@ -471,6 +516,7 @@ struct Server::Impl final : core::EventSink {
     bool echo_sent = false;
     int32_t completion_tokens = 0;
     int32_t cached_tokens = -1;  // prompt tokens the engine continued from its prefix cache (-1: not known yet)
+    core::CacheSource cache_source = core::CacheSource::none;  // with cached_tokens
     // For the requests log, the events stream and the answer's timings: engine steps that gave it tokens, when the
     // first and the latest came, the seconds it waited for a slot (negative: not known yet), and the draft tokens its
     // speculative steps checked and accepted.
@@ -644,8 +690,9 @@ struct Server::Impl final : core::EventSink {
     think_begin = tok.token_id("<think>");
     if (think_begin < 0) think_begin = tok.token_id("[THINK]");
     if (think_end < 0) think_end = tok.token_id("[/THINK]");
-    for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>",
-                          "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"})
+    // special in Qwen4's vocabulary; Inkling 2's, Muse Glimmer's and NemoChonk's reply parts (their parsers split reasoning from content on them)
+    for (const char* m : {"<think>", "</think>", "<tool_call>", "</tool_call>", "<|message_model|>", "<|content_thinking|>", "<|content_text|>",
+                          "<|end_message|>", "<|start|>", "<|message|>", "<|eom|>", "[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "[CALL_ID]"})
       if (const int32_t id = tok.token_id(m); id >= 0 && tok.is_special(id)) parser_markup.push_back(id);
     im_start = tok.token_id("<|im_start|>");
     if (im_start < 0) im_start = tok.token_id("<|assistant|>");  // role-marker templates (flint): the generation prompt's header
@@ -661,6 +708,7 @@ struct Server::Impl final : core::EventSink {
   core::Histogram prepare_hist;  // loop thread only
 
   std::mutex spec_mu;  // cvocab and specs: the prepare threads share them
+  core::PrefixAnchorCache prefix_anchors;  // byte-level BPE respelling for stable prefix-cache hits
   std::shared_ptr<const core::ConstraintSpec> constraint_for(const Value& schema, bool raw, int32_t start_after, std::string& err) {
     std::lock_guard<std::mutex> lk(spec_mu);
     if (!cvocab) {
@@ -1248,7 +1296,7 @@ struct Server::Impl final : core::EventSink {
   std::string cors_preflight() const {
     if (cfg.cors_origin.empty()) return {};
     return "Access-Control-Allow-Origin: " + cfg.cors_origin +
-           "\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+           "\r\nAccess-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n"
            "Access-Control-Allow-Headers: Authorization, Content-Type, OpenAI-Beta\r\n"
            "Access-Control-Max-Age: 86400\r\n";
   }
@@ -1313,7 +1361,7 @@ struct Server::Impl final : core::EventSink {
     if (p == "/v1/models") return send_json(c, 200, models_body(), ka, head);
     if (p.rfind("/v1/models/", 0) == 0) {  // retrieve one model
       const std::string id = p.substr(std::strlen("/v1/models/"));
-      if (id != engine.model().name)
+      if (!serve::names_model(id, engine.model().name))
         return send_error(c, {404, "The model `" + id + "` does not exist.", "NotFoundError", "model"}, ka);
       return send_json(c, 200, model_body(), ka, head);
     }
@@ -1333,7 +1381,7 @@ struct Server::Impl final : core::EventSink {
   bool admin_token_ok(const http::Request& req) const {
     return !cfg.admin_token.empty() && util::equal_constant_time(bearer_of(req), cfg.admin_token);
   }
-  // Admins (the requests log, drain, request ids in the events stream): the admin token, or a program of this machine
+  // Admins (the requests log, sessions, drain, request ids in the events stream): the admin token, or a program of this machine
   // calling directly while loopback trust is on (local_caller.hpp: no proxy relayed it, no web page sent it).
   bool is_admin(const Conn& c, const http::Request& req) const {
     return admin_token_ok(req) || (cfg.loopback_admin && c.peer.loopback && !loopback_doubt(req));
@@ -1419,7 +1467,7 @@ struct Server::Impl final : core::EventSink {
     return !is_admin(c, req);
   }
   // Where a request's bearer decides: with keys required, every path keys_admit guards; always, the routes whose
-  // answer depends on being an admin (requests, drain, events).
+  // answer depends on being an admin (requests, sessions, drain, events).
   bool bearer_decides(const http::Request& req) {
     if (keys.mode() == KeysMode::required && (req.path.starts_with("/v1/") || is_status_path(req.path))) return true;
     return is_admin_route(req.path);
@@ -1427,7 +1475,7 @@ struct Server::Impl final : core::EventSink {
   static bool is_admin_route(std::string_view p) {
     if (!p.starts_with(kConsolePrefix)) return false;
     const std::string_view route = p.substr(kConsolePrefix.size());
-    return route == "requests" || route == "drain" || route == "events";
+    return route == "requests" || route == "sessions" || route.starts_with(kSessionPrefix) || route == "drain" || route == "events";
   }
 
   // Who sent a request (the requests log, the events stream): its API key's name; the name the admin gives it
@@ -1442,19 +1490,24 @@ struct Server::Impl final : core::EventSink {
 
   api::ServerView view() { return {.cfg = cfg, .model = engine.model(), .state = state, .started_at_ms = started_at_ms, .keys = keys.mode()}; }
 
-  // GET /xenithium/v1/{status,config,stats,events,requests}, POST /xenithium/v1/drain.
+  // GET /xenithium/v1/{status,config,stats,events,requests,sessions}, POST /xenithium/v1/drain, DELETE /xenithium/v1/sessions/<id>.
   void handle_console(Conn* c, const http::Request& req) {
     const bool ka = req.keep_alive, head = req.method == "HEAD", get = head || req.method == "GET";
     const std::string_view route = std::string_view(req.path).substr(kConsolePrefix.size());
     const ApiError wrong_method{405, "Method Not Allowed", "MethodNotAllowed"};
     if (route == "drain") return req.method == "POST" ? drain(c, req) : send_error(c, wrong_method, ka);
-    if (route != "status" && route != "config" && route != "stats" && route != "events" && route != "requests")
+    if (route.starts_with(kSessionPrefix)) return req.method == "DELETE" ? delete_session(c, req, route.substr(kSessionPrefix.size())) : send_error(c, wrong_method, ka);
+    if (route != "status" && route != "config" && route != "stats" && route != "events" && route != "requests" && route != "sessions")
       return send_error(c, {404, "Not Found", "NotFoundError"}, ka);
     if (!get) return send_error(c, wrong_method, ka);
     if (route == "status") return send_json(c, 200, json::dump(api::status_body(view(), engine.stats(), api::unix_ms())), ka, head);
     if (route == "config") return send_json(c, 200, json::dump(api::config_body(view())), ka, head);
     if (route == "stats") return send_json(c, 200, json::dump(api::stats_body(view(), engine.stats(), api::unix_ms())), ka, head);
     if (route == "requests") return requests(c, req, head);
+    if (route == "sessions") {
+      if (!is_admin(*c, req)) return send_error(c, not_admin(*c, req), ka);
+      return send_json(c, 200, json::dump(api::sessions_body(engine.sessions(), engine.stats().kv_store)), ka, head);
+    }
     open_events_stream(c, req, head);
   }
 
@@ -1474,6 +1527,20 @@ struct Server::Impl final : core::EventSink {
     body.set("schema", Value::string("xenithium.requests/1"));
     body.set("requests", std::move(list));
     send_json(c, 200, json::dump(body), ka, head);
+  }
+
+  // DELETE /xenithium/v1/sessions/<id> (admin; the id percent-encoded): the engine forgets the chat's cache on every level.
+  void delete_session(Conn* c, const http::Request& req, std::string_view encoded) {
+    const bool ka = req.keep_alive;
+    if (!is_admin(*c, req)) return send_error(c, not_admin(*c, req), ka);
+    const std::optional<std::string> id = percent_decode(encoded);
+    if (!id) return send_error(c, {400, "the session id in the path has a bad percent escape", "BadRequestError", "session_id"}, ka);
+    if (id->empty() || !engine.delete_session(*id)) return send_error(c, {404, "This server holds no session with this id.", "NotFoundError", "session_id"}, ka);
+    Value body = Value::object();
+    body.set("schema", Value::string("xenithium.sessions/1"));
+    body.set("deleted", Value::boolean(true));
+    body.set("id", Value::string(*id));
+    send_json(c, 200, json::dump(body), ka);
   }
 
   // POST /xenithium/v1/drain {"timeout_s": N} (admin): from now on new generation requests get 503 with Retry-After;
@@ -1673,6 +1740,7 @@ struct Server::Impl final : core::EventSink {
     r.client = g.client;
     r.prompt_tokens = rc.prompt_tokens;
     r.cached_tokens = rc.cached_tokens;
+    r.cache_source = core::cache_source_name(cache_source(g));
     r.completion_tokens = rc.completion_tokens;
     r.steps = rc.steps;
     if (rc.queue_s) r.queue_ms = std::llround(*rc.queue_s * 1000.0);
@@ -1701,7 +1769,7 @@ struct Server::Impl final : core::EventSink {
     json::write_string(m.name, s);
     s += ",\"object\":\"model\",\"created\":";
     append_int(s, static_cast<long long>(std::time(nullptr)));
-    s += ",\"owned_by\":\"xenithium\",\"root\":";
+    s += ",\"owned_by\":\"blueshift\",\"root\":";
     json::write_string(m.name, s);
     s += ",\"parent\":null,\"max_model_len\":";
     append_int(s, m.max_model_len);  // the longest ONE request (prompt + output): the context per slot
@@ -1860,6 +1928,10 @@ struct Server::Impl final : core::EventSink {
            static_cast<double>(st.lend_park_drops));
     metric("xenithium:kv_lend_pressure_drops_total", "counter", "Parked sequences dropped so a reservation keeps the lent experts.",
            static_cast<double>(st.lend_pressure_drops));
+    if (st.kv_store.on)
+      for (const api::KvStoreFigure& f : api::kv_store_figures())
+        metric(("xenithium:kv_store_" + std::string(f.name) + (f.counter ? "_total" : "")).c_str(), f.counter ? "counter" : "gauge", std::string(f.help).c_str(),
+               static_cast<double>(st.kv_store.*f.value));
     metric("vllm:prompt_tokens_total", "counter", "Prefill tokens processed.", static_cast<double>(st.prompt_tokens));
     metric("vllm:generation_tokens_total", "counter", "Tokens generated.", static_cast<double>(st.generation_tokens));
     metric("vllm:spec_decode_num_drafts_total", "counter", "Speculative steps, one per request.",
@@ -2221,7 +2293,7 @@ struct Server::Impl final : core::EventSink {
     }
 
     const auto& model = engine.model();
-    if (const std::string* m = r.get_string("model"); m && !m->empty() && *m != model.name)
+    if (const std::string* m = r.get_string("model"); m && !m->empty() && !serve::names_model(*m, model.name))
       return send_error({404, "The model `" + *m + "` does not exist.", "NotFoundError", "model"});
 
     ApiError err;
@@ -2244,6 +2316,7 @@ struct Server::Impl final : core::EventSink {
 
     auto& prompt = p.prompt;
     auto& prompt_text = p.prompt_text;
+    std::string anchor_text;
     bool& thinking = p.thinking;
     bool& tools_on = p.tools_on;
     bool& no_tool_parse = p.no_tool_parse;
@@ -2337,6 +2410,15 @@ struct Server::Impl final : core::EventSink {
         prompt.insert(prompt.end(), ids.begin(), ids.end());
         rendered += seg.text;
         data_segments |= !seg.special;
+      }
+      if (image_urls.empty() && video_urls.empty() && !data_segments && prompt.size() >= 64) {
+        core::PrefixAnchorCodec codec;
+        codec.decode_piece = [&](int32_t id, std::string& out) { tok.decode_piece(id, out, false); };
+        codec.encode = [&](std::string_view sv) { return tok.encode(sv); };
+        codec.is_special = [&](int32_t id) { return tok.is_special(id); };
+        if (auto anchored = prefix_anchors.respell(codec, rendered, prompt, 64); anchored.respelled)
+          prompt = std::move(anchored.tokens);
+        anchor_text = std::move(rendered);
       }
       if (!image_urls.empty() || !video_urls.empty()) {  // each placeholder token -> the image's / the video frames' tokens
         util::FetchBudget fetch_budget = util::fetch_budget(cfg.fetch);  // all of this request's downloads together
@@ -2448,7 +2530,7 @@ struct Server::Impl final : core::EventSink {
         }
         prompt = std::move(expanded);
       }
-      thinking = chat_fmt->thinking_with_effort(et, opt.reasoning_effort);
+      thinking = chat_fmt->thinking_of(et, kw, opt.reasoning_effort);
       tools_on = tools && tools->is_array() && !tools->arr.empty();
       no_tool_parse = tools_on && choice_mode == "none";
       if (tools_on) tools_val = *tools;
@@ -2519,6 +2601,15 @@ struct Server::Impl final : core::EventSink {
       if (pv->is_string()) {
         prompt = tok.encode(pv->str);
         prompt_text = pv->str;
+        if (prompt.size() >= 64) {
+          core::PrefixAnchorCodec codec;
+          codec.decode_piece = [&](int32_t id, std::string& out) { tok.decode_piece(id, out, false); };
+          codec.encode = [&](std::string_view sv) { return tok.encode(sv); };
+          codec.is_special = [&](int32_t id) { return tok.is_special(id); };
+          if (auto anchored = prefix_anchors.respell(codec, prompt_text, prompt, 64); anchored.respelled)
+            prompt = std::move(anchored.tokens);
+        }
+        anchor_text = prompt_text;
       } else if (pv->is_array() && !pv->arr.empty() && pv->arr[0].is_number()) {
         const int32_t vocab = tok.vocab_size();
         for (const Value& t : pv->arr) {
@@ -2536,7 +2627,7 @@ struct Server::Impl final : core::EventSink {
 
     core::SamplingParams& sp = p.sp;
     std::vector<std::string>& stops = p.stops;
-    if (!parse_sampling(r, chat, prompt.size(), sp, stops, err)) return send_error(err);
+    if (!parse_sampling(r, chat, prompt.size(), sp, stops, err) || !read_session_id(r, sp.session_id, err)) return send_error(err);
     // the prefix cache's mark of a chat request = where its last message header (the generation
     // prompt, "<|im_start|>assistant\n...") starts: the conversation's next turn renders everything before it the same
     // way and differs from there (the reply, rendered back without its reasoning, or other text)
@@ -2546,6 +2637,8 @@ struct Server::Impl final : core::EventSink {
           sp.prefix_mark = static_cast<int32_t>(i);
           break;
         }
+    if (!anchor_text.empty() && prompt.size() >= 64 && p.media.empty())
+      prefix_anchors.record(anchor_text, prompt, sp.prefix_mark > 0 ? static_cast<size_t>(sp.prefix_mark) : prompt.size());
     if (!read_steering(r, prompt, chat, sp.steer, err)) return send_error(err);
     sp.steer.tools = tools_on;
     if (constrained) {  // a thinking chat is constrained after its reasoning ends (</think>)
@@ -2749,6 +2842,8 @@ struct Server::Impl final : core::EventSink {
     return g.choices.empty() ? 0 : std::clamp(g.choices[0]->cached_tokens, 0, g.prompt_tokens);
   }
 
+  static core::CacheSource cache_source(const Gen& g) { return g.choices.empty() ? core::CacheSource::none : g.choices[0]->cache_source; }
+
   // What the server saw of the request over its choices; the requests log and the answer's timings both read it. The
   // slot wait is the first choice's, as the prompt's cached tokens are.
   static RequestClock request_clock(const Gen& g) {
@@ -2795,7 +2890,9 @@ struct Server::Impl final : core::EventSink {
     append_int(s, completion);
     s += ",\"prompt_tokens_details\":{\"cached_tokens\":";
     append_int(s, cached_tokens(g));
-    s += "}}";
+    s += ",\"cache_source\":\"";
+    s += core::cache_source_name(cache_source(g));
+    s += "\"}}";
   }
 
   // tool_choice named / required: the collected JSON content -> ch.calls (a named call's arguments
@@ -3145,7 +3242,7 @@ struct Server::Impl final : core::EventSink {
     for (const auto& k : ch.calls) calls.push_back({k.id, k.name, k.arguments});
     output = responses::output_items(ch.reasoning, ch.content, ch.lp_content, g.top_n >= 0, calls);
     const long long reasoning = ch.reasoning.empty() ? 0 : static_cast<long long>(tok.encode(ch.reasoning).size());
-    use = responses::usage(g.prompt_tokens, cached_tokens(g), ch.completion_tokens, reasoning);
+    use = responses::usage(g.prompt_tokens, cached_tokens(g), core::cache_source_name(cache_source(g)), ch.completion_tokens, reasoning);
     return std::strcmp(ch.finish, "length") == 0 ? "incomplete" : "completed";
   }
 
@@ -3185,6 +3282,7 @@ struct Server::Impl final : core::EventSink {
     if (first) {
       e.prompt_logprobs = ev.prompt_logprobs;
       e.cached_tokens = ev.cached_tokens;
+      e.cache_source = ev.cache_source;
       e.queue_s = ev.queue_s;
     }
     if (last) {
@@ -3255,7 +3353,10 @@ struct Server::Impl final : core::EventSink {
       return;
     }
 
-    if (ev.cached_tokens >= 0) ch.cached_tokens = ev.cached_tokens;
+    if (ev.cached_tokens >= 0) {
+      ch.cached_tokens = ev.cached_tokens;
+      ch.cache_source = ev.cache_source;
+    }
     if (g.prompt_lp >= 0 && g.prompt_lp_json.empty() && !ev.prompt_logprobs.empty())
       g.prompt_lp_json = prompt_lp_list(g.prompt_ids, ev.prompt_logprobs, ch.token_ids);
     // Logprobs of this event: the echoed prompt's (first event), then each token's.

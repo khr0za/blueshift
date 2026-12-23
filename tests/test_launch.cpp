@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Host-only gate for the launcher (tools/launch): the settings catalog against the real
 // scripts/start-server.sh and docs/server-env.md, env files, validation, the key decoder, text
 // layout, and whole screen flows on an off-screen canvas (no terminal, no processes).
@@ -45,7 +46,7 @@ bool has(const std::string &hay, const std::string &needle) { return hay.find(ne
 void write(const std::string &path, const std::string &text) { std::ofstream(path) << text; }
 
 // A launcher root for the screen tests: the checkout's scripts, docs and models by symlink (the launcher reads them
-// through AppConfig::root) and an executable stub build/xenithium-server. The model card's readiness row adds a "server
+// through AppConfig::root) and an executable stub build/blueshift-server. The model card's readiness row adds a "server
 // not built" chip when the binary is missing and drops the chips that then no longer fit, the ranking chip among them,
 // so a test that reads the row must not depend on whether the source tree it runs from has a built server. The
 // launcher's writes under build/ land here, not in the source tree.
@@ -54,7 +55,7 @@ std::string make_test_root(const std::string &source_root, const std::string &di
   const std::string root = dir + "/root";
   fs::create_directories(root + "/build");
   for (const char *name : {"scripts", "docs", "models"}) fs::create_directory_symlink(source_root + "/" + name, root + "/" + name);
-  const std::string server = root + "/build/xenithium-server";
+  const std::string server = root + "/build/blueshift-server";
   write(server, "#!/bin/sh\n");
   chmod(server.c_str(), 0755);
   return root;
@@ -163,7 +164,7 @@ void test_catalog(const std::string &root) {
   expect(check_value(*hot, "auto", "qwen38", root).empty() && check_value(*hot, "/nonexistent/hot-rank.xrc", "qwen38", root).empty(),
          "XEN_HOT_RANK: auto valid, and a file that does not exist yet is fine (the server records it)");
   const Spec *hotn = cat.find("XEN_HOT");
-  expect(hotn && hotn->def.empty() && hotn->flag == "--hot" && scope_name(*hotn).find("qwen38") != std::string::npos && scope_name(*hotn).find("nemochonk") != std::string::npos && hotn->kind == Kind::Int,
+  expect(hotn && hotn->def.empty() && hotn->flag == "--hot" && scope_name(*hotn) == "qwen38, glm53, deepseek4, deepseek41, nemochonk only" && hotn->kind == Kind::Int,
          "XEN_HOT: a MoE setting, empty = auto (as many as fit)");
   const Spec *pf = cat.find("XEN_PREFILL_PART_MS");
   expect(pf && pf->def == "-1", "${X:--1} parses as -1");
@@ -488,15 +489,15 @@ void test_catalog(const std::string &root) {
                !unused_reason(*ab, "qwen38", on).empty() && !unused_reason(*ab, "llama", on).empty() && !unused_reason(*ab, "flint", on).empty(),
            "W4A8 GEMM body: a qwen35 choice auto / slm / direct, default auto, flag from the docs, shown only with XEN_PREFILL_W4=a8");
   }
-  {  // TP1 / TP2 and TP1's card (shown only with TP1); the wire is TP2's
+  {  // TP1 / TP2 and the card (TP1's, or the first of TP2's pair); the wire is TP2's
     const Spec *tp = cat.find("XEN_TP"), *cd = cat.find("XEN_CARD"), *wr = cat.find("XEN_WIRE");
     Values one = dv;
     one["XEN_TP"] = "1";
     expect(tp && tp->def == "2" && tp->flag == "--tp" && tp->choices.size() == 3 && unused_reason(*tp, "qwen35", dv).empty() &&
                !unused_reason(*tp, "qwen38", dv).empty(),
            "TP: a qwen35 choice (2 / 4 / 1), default 2, flag from the docs");
-    expect(cd && cd->def == "0" && cd->flag == "--card" && !unused_reason(*cd, "qwen35", dv).empty() && unused_reason(*cd, "qwen35", one).empty(),
-           "TP1 card: default 0, flag from the docs, shown only with XEN_TP=1");
+    expect(cd && cd->def == "0" && cd->flag == "--card" && unused_reason(*cd, "qwen35", dv).empty() && unused_reason(*cd, "qwen35", one).empty(),
+           "card: default 0, flag from the docs, shown with XEN_TP=1 and 2");
     expect(wr && unused_reason(*wr, "qwen35", dv).empty() && !unused_reason(*wr, "qwen35", one).empty(), "two-card wire: hidden with TP1");
     const Spec *pw = cat.find("XEN_PREFILL_WIRE");
     expect(pw && pw->def == "auto" && pw->flag == "--prefill-wire" && pw->choices.size() == 3 && unused_reason(*pw, "qwen35", dv).empty() &&
@@ -539,8 +540,8 @@ void test_catalog(const std::string &root) {
     expect(t8 && t8->def == "2" && t8->flag == "--tp" && unused_reason(*t8, "qwen38", one).empty() && !unused_reason(*t8, "qwen35", dv).empty() &&
                !unused_reason(*tp, "qwen38", one).empty(),
            "qwen38 TP: its own qwen38 setting (default 2), apart from qwen35's XEN_TP");
-    expect(c8 && c8->def == "0" && c8->flag == "--card" && !unused_reason(*c8, "qwen38", one).empty() && unused_reason(*c8, "qwen38", one8).empty(),
-           "qwen38 TP1 card: shown only with XEN_Q38_TP=1, not with qwen35's XEN_TP=1");
+    expect(c8 && c8->def == "0" && c8->flag == "--card" && unused_reason(*c8, "qwen38", dv).empty() && unused_reason(*c8, "qwen38", one8).empty(),
+           "qwen38 card: shown with XEN_Q38_TP=1 and 2");
   }
   const Spec *lmh = cat.find("XEN_LM_HEAD");
   expect(lmh && lmh->def == "auto" && lmh->flag == "--lm-head" && lmh->choices.size() == 4 && lmh->choices[0] == "auto" && unused_reason(*lmh, "qwen35", dv).empty() &&
@@ -698,8 +699,8 @@ void test_validate(const std::string &root) {
            "prefill page selection: 0 (dense) by default, up to 4096 pages, qwen35 only");
     const Spec *pm = cat.find("XEN_PREFILL_MERGE");
     expect(pm && pm->def == "16" && chk("XEN_PREFILL_MERGE", "8", "qwen35").empty() && !chk("XEN_PREFILL_MERGE", "0", "qwen35").empty() &&
-               !chk("XEN_PREFILL_MERGE", "17", "qwen35").empty() && !unused_reason(*pm, "qwen38", Values{}).empty() && !unused_reason(*pm, "llama", Values{}).empty(),
-           "prompts per prefill call: 16 by default, 1 (a call per prompt) to 16, qwen35 only");
+               !chk("XEN_PREFILL_MERGE", "17", "qwen35").empty() && unused_reason(*pm, "qwen38", Values{}).empty() && !unused_reason(*pm, "llama", Values{}).empty(),
+           "prompts per prefill call: 16 by default, 1 (a call per prompt) to 16, qwen35 and qwen38 only");
     const Spec *sh = cat.find("XEN_SELECT_HEADS");
     expect(sh && sh->def == "auto" && chk("XEN_SELECT_HEADS", "same", "qwen35").empty() && !chk("XEN_SELECT_HEADS", "table", "qwen35").empty() &&
                !unused_reason(*sh, "qwen38", Values{}).empty(),
@@ -774,7 +775,7 @@ void test_validate(const std::string &root) {
                     errs({{"XEN_SEG_ROWS", "16"}, {"XEN_STEP_ROWS", "8"}, {"XEN_SLOTS", "4"}}) == "XEN_SEG_ROWS;" &&
                     errs({{"XEN_SEG_ROWS", "8"}, {"XEN_STEP_ROWS", "8"}, {"XEN_SLOTS", "16"}}) == "XEN_STEP_ROWS;";  // 8 pinned - the default 16-row segments would add their own error first
     expect(ok, "step rows: XEN_STEP_ROWS / XEN_SEG_ROWS / XEN_DRAFT_DEPTHS checked as the server checks them");
-    // The wide steps (64 and 128 rows) are qwen38's on four cards: refused on another arch and on fewer cards
+    // The wide steps are qwen38's: 128 rows on four cards, 64 rows on four or two (the model refuses int4 experts there)
     auto wide_errs = [&](const char *arch, const char *rows, const char *tp) {
       Values w = defaults_of(cat);
       w["XEN_STEP_ROWS"] = rows, w["XEN_Q38_TP"] = tp;
@@ -782,9 +783,10 @@ void test_validate(const std::string &root) {
       for (const auto &i : validate(w, arch, root)) n += i.error && i.key == "XEN_STEP_ROWS";
       return n;
     };
-    expect(wide_errs("qwen38", "128", "4") == 0 && wide_errs("qwen38", "64", "4") == 0 && wide_errs("qwen38", "128", "2") == 1 && wide_errs("qwen38", "64", "2") == 1 &&
-               wide_errs("qwen35", "128", "4") == 1 && wide_errs("qwen35", "64", "4") == 1,
-           "step rows: 64 and 128 take qwen38 on four cards");
+    expect(wide_errs("qwen38", "128", "4") == 0 && wide_errs("qwen38", "64", "4") == 0 && wide_errs("qwen38", "128", "2") == 1 && wide_errs("qwen38", "64", "2") == 0 &&
+               wide_errs("qwen38", "64", "1") == 1 && wide_errs("qwen38", "128", "1") == 1 && wide_errs("qwen35", "128", "4") == 1 &&
+               wide_errs("qwen35", "64", "4") == 1,
+           "step rows: 128 takes qwen38 on four cards, 64 on four or two");
     // Flint's DFlash drafter in its 8-row steps: 7,3 clean, 7,7 (2 x 8 rows) an error
     auto errs_f = [&](const std::map<std::string, std::string> &set) {
       Values w = defaults_of(cat);
@@ -949,11 +951,11 @@ void test_exit_reason() {
 }
 
 void test_serving_command() {
-  expect(serving_command({"./build/xenithium-server", "--settings", "build/launch/launch.env", "--port", "8000"}), "servers: a launch's command line serves");
+  expect(serving_command({"./build/blueshift-server", "--settings", "build/launch/launch.env", "--port", "8000"}), "servers: a launch's command line serves");
   for (const char *mode : {"--plan", "--check", "--print-command", "--explain", "--help"})
-    expect(!serving_command({"./build/xenithium-server", "--settings", "build/launch/launch.env", mode}),
+    expect(!serving_command({"./build/blueshift-server", "--settings", "build/launch/launch.env", mode}),
            std::string("servers: a command line with ") + mode + " prints and exits, so find_servers leaves it out");
-  expect(!serving_command({"./build/xenithium-server", "--settings", "", "--plan", "idle"}), "servers: --plan idle too");
+  expect(!serving_command({"./build/blueshift-server", "--settings", "", "--plan", "idle"}), "servers: --plan idle too");
 }
 
 // The console adopts only servers of its own account: it sends them its admin token.
@@ -1079,10 +1081,10 @@ void test_app(const std::string &root) {
     return screen(c);
   };
   std::string s = run({});
-  expect(has(s, "xenithium") && has(s, "Settings") && has(s, "Logs") && has(s, "moe-a") && has(s, "qwen38"), "first frame: header, model card, settings");
+  expect(has(s, "blueshift") && has(s, "Settings") && has(s, "Logs") && has(s, "moe-a") && has(s, "qwen38"), "first frame: header, model card, settings");
   expect(has(s, "recorded from this run on"), "the model card says a MoE model's ranking is recorded from this run on (none yet)");
   expect(has(s, "8,123") || has(s, "8123"), "the file's port is shown");
-  expect(has(app.preview(), "--port 8123") && has(app.preview(), "xenithium-server"), "preview is the script's dry run with the file's values");
+  expect(has(app.preview(), "--port 8123") && has(app.preview(), "blueshift-server"), "preview is the script's dry run with the file's values");
   expect(!has(s, "W4 k-split target") && has(run({Key::of(Key::End)}), "this model does not use"), "qwen35-only settings hidden for a qwen38 model");  // the KV pool applies to both
   run({Key::of(Key::Home)});
   expect(!app.dirty(), "nothing unsaved after open");
@@ -1233,7 +1235,15 @@ void test_app(const std::string &root) {
   }
   expect(app.values().at("XEN_PORT") == "8000" && app.values().at("XEN_SLOTS") == "4", "a model without a settings file starts from the defaults (moe-a's port and slots stay in its file)");
   expect(app.values().at("XEN_SERVED_NAME") == "dense-b", "switching the model retakes the served name from its folder name");
-  expect(has(s, "KV pool") && has(s, "Checkpoint drafter"), "qwen35 settings shown after the switch");
+  {
+    // The list from Capacity to Speculative is longer than the 36 rows of the main canvas.
+    Canvas tall;
+    tall.resize(120, 90);
+    app.draw(tall);
+    const std::string st = screen(tall);
+    expect(has(st, "KV pool") && has(st, "Checkpoint drafter"), "qwen35 settings shown after the switch");
+    app.draw(c);
+  }
   expect(!has(app.preview(), "--hot-rank"), "a qwen38-only setting is left at its default (no --hot-rank) for qwen35");
   // The DFlash drafter is picked, not typed: Enter lists the DFlash 2 checkpoints under the models directory.
   s = run({ch('/'), ch('f'), ch('l'), ch('a'), Key::of(Key::Enter), Key::of(Key::Enter)});
@@ -1496,7 +1506,7 @@ void test_bench(const std::string &root) {
   // alpha's newest run: its report carries the summary's tables and the notes.
   s = run({Key::of(Key::Down), Key::of(Key::Enter)});  // Down skips alpha's header
   expect(app.bench_selected_decode() == "120.0" && has(s, "code 130.0") && has(s, "2000:4300.0") && has(s, "decode at depth 109000:88.0") && has(s, "8:612.0") &&
-             has(s, "xenithium-bench report") && has(s, "XEN_SLOTS=16") && has(s, "efficiency 1.9 tokens per joule") &&
+             has(s, "blueshift-bench report") && has(s, "XEN_SLOTS=16") && has(s, "efficiency 1.9 tokens per joule") &&
              has(s, "quality   97.1 %") && has(s, "report.html"),
          "bench: a run's report shows its summary (categories, prefill, decode at depth, concurrency), its notes and the report command");
   s = run({Key::of(Key::Esc), Key::of(Key::Down), Key::of(Key::Enter)});
@@ -1548,7 +1558,7 @@ void test_bench(const std::string &root) {
   std::set<std::string> mode_names;
   for (const BenchMode mode : kBenchModes) mode_names.insert(bench_mode_name(mode));
   expect(mode_names.size() == std::size(kBenchModes), "bench: every mode has its own tag");
-  const auto ln = launch_notes("# Written by xenithium-launch\nXEN_MODEL_ENV=\nXEN_SLOTS=8\nXEN_QSA_PF_TILES=\nXEN_MODEL='/m/a b'\n");
+  const auto ln = launch_notes("# Written by blueshift-launch\nXEN_MODEL_ENV=\nXEN_SLOTS=8\nXEN_QSA_PF_TILES=\nXEN_MODEL='/m/a b'\n");
   expect(ln.size() == 2 && ln[0].first == "XEN_MODEL" && ln[0].second == "/m/a b" && ln[1].first == "XEN_SLOTS" && ln[1].second == "8",
          "bench: launch notes = the launch.env's non-empty settings, unquoted, in key order");
 

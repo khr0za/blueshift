@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the catalog's "Prompt processing & cache" settings: prompt reading and the prefix cache.
 // One entry per setting: the field it fills, its bounds and its description (the help panel and the docs row of
 // docs/server-env.md); the default is the field's initialiser.
@@ -17,6 +18,10 @@ constexpr std::string_view kPrefillFetchWords[] = {"auto"};
 constexpr Choice kPrefixCacheGibChoices[] = {{"2"}, {"4"}, {"8"}, {"16"}};
 constexpr Choice kPrefixMarkMinChoices[] = {{"0", "every chat prompt"}, {"1024"}, {"2048"}, {"8192"}};
 constexpr Choice kPrefillShareChoices[] = {{"0.33"}, {"0.5"}};
+constexpr Choice kKvStoreDirNames[] = {{"", "off (no store)"}};
+constexpr Choice kKvStoreDiskGibChoices[] = {{"200"}, {"400"}, {"800"}};
+constexpr Choice kKvStoreRamGibChoices[] = {{"0", "off (disk only)"}, {"16"}, {"64"}};
+constexpr Choice kKvStoreDaysChoices[] = {{"1"}, {"7"}, {"14"}, {"30"}};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_CHUNK", .flag = "--prefill-chunk", .label = "Prefill chunk", .group = Group::prompt, .kind = Kind::integer,
@@ -59,7 +64,7 @@ constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_MERGE", .flag = "--prefill-merge", .label = "Prompts per prefill call", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 16, .choices = kPrefillMergeChoices}, .bind = bind<&serve::Options::prefill_merge>(), .unit = "prompts",
      .value_hint = "1..16", .needs = {Capability::arch_listed},
-     .brief = "qwen35: short prompts that are waiting together are read in one call instead of one call each. Most of a short call's time does not "
+     .brief = "qwen35, qwen38: short prompts that are waiting together are read in one call instead of one call each. Most of a short call's time does not "
          "depend on its length, so a burst of new requests gets its first tokens sooner.\n"
          "\n"
          "`1`  a call per prompt\n"
@@ -70,7 +75,8 @@ constexpr Setting kEntries[] = {
          "Gives: + tokens per second in all and + mean time to first token when many short requests arrive at once.\n"
          "Takes: - time to first token of the earliest prompts of a small burst: the prompts of a shared call get their first token together.\n"
          "Output: identical. Each prompt's rows are computed as in its own call.\n"
-         "Note: only prompts of 33 to 511 tokens share a call, up to 1,023 rows in all."},
+         "Note: only prompts of 33 to 511 tokens share a call, up to 1,023 rows in all. qwen38 (one or two cards per replica, no MTP layer): 1 to 511 "
+         "tokens left to read, up to a prefill chunk in all."},
     {.key = "XEN_PREFILL_COLD_STAGE", .flag = "--prefill-cold-stage", .label = "Cold-expert staging", .group = Group::prompt, .kind = Kind::integer,
      .bounds = {.lo = 0, .choices = kPrefillColdStageChoices}, .bind = bind<&serve::Options::prefill_cold_stage>(), .unit = "blobs", .value_hint = "N",
      .needs = {Capability::expert_tiering}, .moves_memory = true,
@@ -194,6 +200,44 @@ constexpr Setting kEntries[] = {
         "that can evict parked conversations or turn the fork into a full prompt read when the KV pool is tight.<br><br>`1`  reserve after the "
         "fork<br>`0`  today's policy (the default)<br><br>Gives (1): + cache hits on a tight KV pool.<br>Needs: the prefix cache. Output: the "
         "same as without the cache."},
+    {.key = "XEN_KV_STORE_DIR", .flag = "--kv-store-dir", .label = "KV store folder", .group = Group::prompt, .kind = Kind::path,
+     .bounds = {.empty_ok = true}, .names = kKvStoreDirNames, .bind = bind<&serve::Options::kv_store_dir>(), .value_hint = "DIR", .file = FileScope::model,
+     .brief = "Keeps the cache of finished chats in host RAM and in this folder, behind the prefix cache. A chat then continues without a new read of its "
+         "history, also after a restart.\n"
+         "\n"
+         "`empty`  off (the default)\n"
+         "`a folder`  on. The server makes the folder if it is not there. Several servers can share it.\n"
+         "\n"
+         "Gives: + time to first token on a chat that left the cards.\n"
+         "Takes: - disk space (`XEN_KV_STORE_DISK_GIB`) and host RAM (`XEN_KV_STORE_RAM_GIB`). The files come from what the chats said: only "
+         "the server's user can read them.\n"
+         "Needs: the prefix cache. Output: the same as from the prefix cache."},
+    {.key = "XEN_KV_STORE_DISK_GIB", .flag = "--kv-store-disk-gib", .label = "KV store disk limit", .group = Group::prompt, .kind = Kind::real,
+     .bounds = {.lo = 0, .choices = kKvStoreDiskGibChoices, .lo_open = true}, .bind = bind<&serve::Options::kv_store_disk_gib>(), .unit = "GiB",
+     .value_hint = "F", .file = FileScope::model,
+     .brief = "The most disk space of the KV store's folder, all models together. Past it, the chat that was used least recently goes first.\n"
+         "\n"
+         "Gives (more): + chats that continue without a new read.\n"
+         "Takes (more): - disk space.\n"
+         "Output: the same."},
+    {.key = "XEN_KV_STORE_RAM_GIB", .flag = "--kv-store-ram-gib", .label = "KV store host memory", .group = Group::prompt, .kind = Kind::real,
+     .bounds = {.lo = 0, .choices = kKvStoreRamGibChoices}, .bind = bind<&serve::Options::kv_store_ram_gib>(), .unit = "GiB", .value_hint = "F",
+     .file = FileScope::model,
+     .brief = "The most host RAM this server uses for the KV store's copies.\n"
+         "\n"
+         "`0`  no copies in RAM: chats come back from the disk\n"
+         "\n"
+         "Gives (more): + time to first token: a chat comes back from RAM faster than from the disk.\n"
+         "Takes (more): - host RAM.\n"
+         "Output: the same."},
+    {.key = "XEN_KV_STORE_DAYS", .flag = "--kv-store-days", .label = "KV store days", .group = Group::prompt, .kind = Kind::real,
+     .bounds = {.lo = 0, .choices = kKvStoreDaysChoices, .lo_open = true}, .bind = bind<&serve::Options::kv_store_days>(), .unit = "days",
+     .value_hint = "F", .file = FileScope::model,
+     .brief = "How long the KV store keeps a chat after its last message.\n"
+         "\n"
+         "Gives (more): + chats that continue without a new read.\n"
+         "Takes (more): - disk space.\n"
+         "Output: the same."},
     {.key = "XEN_PREFILL_SHARE", .label = "Prompt time share while decoding", .group = Group::prompt, .kind = Kind::real,
      .bounds = {.lo = 0, .hi = 1, .choices = kPrefillShareChoices, .empty_ok = true}, .delivery = Delivery::environment,
      .brief = "How the loop divides its time between reading new prompts and generating for the requests that are already answering. By default every "
@@ -209,6 +253,135 @@ constexpr Setting kEntries[] = {
          "Takes: - a long prompt can take longer to read while others generate (it gets at most its share).\n"
          "Note: every model. 0 and 1 also mean off.\n"
          "Output: the same."},
+    {.key = "XEN_PREFILL_COHORT", .label = "Cohort prefill draining", .group = Group::prompt, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment,
+     .brief = "When two or more prompts wait while nothing decodes, finish prefilling that bounded cohort in full chunks before entering decode.\n"
+         "\n"
+         "`1` or empty  on (the default)\n"
+         "`0`  off: interleave decode as soon as the first prompt finishes\n"
+         "\n"
+         "Gives (1): + cohort prompt speed and + batched decode throughput when several requests arrive together.\n"
+         "Takes (1): - time to first token of the shortest prompt in a burst.\n"
+         "Output: identical."},
+    {.key = "XEN_PF_COALESCE_MS", .label = "Short-prompt coalesce window", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 0, .hi = 2000, .empty_ok = true}, .unit = "ms", .delivery = Delivery::environment,
+     .brief = "With `XEN_PREFILL_MERGE` above 1 while other streams decode, hold a small waiting set of short mergeable prompts up to this many ms so staggered arrivals share one merged prefill call.\n"
+         "\n"
+         "`0` or empty  off (the default)\n"
+         "\n"
+         "Gives: + merged prefill batch size on staggered short bursts.\n"
+         "Takes: - time to first token up to the coalesce window while other streams decode.\n"
+         "Output: identical."},
+    {.key = "XEN_PF_COALESCE_MIN", .label = "Short-prompt coalesce target", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 2, .hi = 16, .empty_ok = true}, .unit = "prompts", .delivery = Delivery::environment,
+     .brief = "With `XEN_PF_COALESCE_MS` above 0, release the coalesce hold early once at least this many mergeable short prompts are waiting. Empty: 4.\n"
+         "\n"
+         "Output: identical."},
+    // GLM-5.3-Flash / DeepSeek-V4.1-Flash (IQ experts)
+    {.key = "XEN_PROMPT_GROUP", .label = "Prompt group rows (GLM-5.3)", .group = Group::prompt, .kind = Kind::integer, .bounds = {.lo = 0, .empty_ok = true},
+     .unit = "rows", .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash: the prompt group pass. A long prompt runs layer by layer for up to this many rows at once, and each MoE layer copies "
+         "its cold experts to the cards once (the stream) instead of computing them row by row on the CPU. Empty: 4096 (the server's default). 0: "
+         "off, the prompt runs in decode steps.\n"
+         "\n"
+         "Takes: - a cancel or a new request waits for the running group call."},
+    {.key = "XEN_PROMPT_GROUP_MIB", .label = "Prompt group buffers (GLM-5.3)", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 1, .empty_ok = true}, .unit = "MiB", .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the prompt group: VRAM per card for the group's buffers; the group gets fewer rows when they do not fit. Empty: 400."},
+    {.key = "XEN_PROMPT_GROUP_FLOOR_GIB", .label = "Prompt group VRAM floor (GLM-5.3)", .group = Group::prompt, .kind = Kind::real,
+     .bounds = {.empty_ok = true}, .unit = "GiB", .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the prompt group: VRAM that each card keeps free after the group's buffers and the stream's ring. Empty: 3.0."},
+    {.key = "XEN_PROMPT_GROUP_HOT", .label = "Prompt group with every expert in VRAM (GLM-5.3)", .group = Group::prompt, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with every expert in VRAM (no CPU pool): the prompt group runs its hot call only. Empty or 1: on. 0: the prompt runs in "
+         "decode steps."},
+    {.key = "XEN_PROMPT_STREAM", .label = "Prompt group stream (GLM-5.3)", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the prompt group: the stream, in which each MoE layer copies its cold experts to the cards once per group call. Empty "
+         "or 1: on. 0: the group computes the cold experts on the CPU pool."},
+    {.key = "XEN_PROMPT_STREAM_EXPERTS", .label = "Prompt stream in expert passes (GLM-5.3)", .group = Group::prompt, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the prompt group: the streamed cold experts run in expert passes (each expert decoded about once per call) instead "
+         "of row passes. Empty: on (the server's default). 0: row passes."},
+    {.key = "XEN_PROMPT_STREAM_OVERLAP", .label = "Prompt stream copies on the copy engine (GLM-5.3)", .group = Group::prompt, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the prompt group: the copies of the streamed experts run on each card's copy engine, so the next copy runs while the "
+         "card computes. Empty: on (the server's default). 0: the copies run on the compute queue."},
+    {.key = "XEN_PROMPT_STREAM_XCHG", .label = "Prompt stream with the exchange (GLM-5.3)", .group = Group::prompt, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the prompt group and the live expert exchange: the stream stays on, and each group call first rebuilds the hot "
+         "tables from the experts in VRAM now. Empty: on (the server's default). 0: with the exchange on, the group computes the cold experts on "
+         "the CPU pool."},
+    {.key = "XEN_PROMPT_STREAM_PASS", .label = "Prompt stream rows per pass (GLM-5.3)", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 32, .empty_ok = true}, .unit = "rows", .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the stream: rows per streamed pass, at least 32. Empty: 512."},
+    {.key = "XEN_PROMPT_STREAM_RATIO", .label = "Prompt stream layer ratio (GLM-5.3)", .group = Group::prompt, .kind = Kind::real,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the stream: a layer streams when its cold (row, expert) picks are at least this many times its cold experts; else "
+         "its cold experts run on the CPU pool. Empty: 12."},
+    {.key = "XEN_PROMPT_STREAM_FEW", .label = "Prompt stream few-pick experts on the CPU (GLM-5.3)", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 0, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the prompt group: in a streamed layer, the cold experts with fewer than this many row picks run on the CPU pool "
+         "instead of the stream. Empty or 0: off (the server's default)."},
+    {.key = "XEN_PROMPT_STREAM_FEW_PAIRS", .label = "Prompt stream CPU pairs cap (GLM-5.3)", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 1, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with XEN_PROMPT_STREAM_FEW: the most (row, expert) pairs per card and layer that go to the CPU pool; the rest stream as "
+         "usual. Empty: 1024."},
+    {.key = "XEN_DS_PROMPT_GROUP", .label = "Prompt group (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash: the prompt group pass, as GLM-5.3-Flash's XEN_PROMPT_GROUP. Empty or 1: on (the default). 0: the prompt runs in "
+         "decode steps."},
+    {.key = "XEN_DS_PROMPT_GROUP_ROWS", .label = "Prompt group rows (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 1, .empty_ok = true}, .unit = "rows", .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash rounds the group down to whole steps. The default is 1024 rows on PP2 and 4096 otherwise. Resident "
+         "groups shrink to fit free VRAM."},
+    {.key = "XEN_DS_PROMPT_GROUP_MIB", .label = "Prompt group buffers (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 1, .empty_ok = true}, .unit = "MiB", .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash with the prompt group: VRAM per card for the group's buffers; the group gets fewer rows when they do not fit. "
+         "Empty: 512."},
+    {.key = "XEN_DS_PROMPT_GROUP_FLOOR_GIB", .label = "Prompt group VRAM floor (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::real,
+     .bounds = {.empty_ok = true}, .unit = "GiB", .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash with the prompt group: VRAM that each card keeps free after the group's buffers. Empty: 3.0."},
+    {.key = "XEN_DS_ATTN_GATHER_LAYERS", .label = "Prompt attention gather layers (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 0, .empty_ok = true}, .unit = "layers", .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash on TP8 with the prompt group: the most layers whose attention sums move BF16 rows inside a "
+         "socket in place of FP32 partials. The result is the same. Each layer takes 15 MiB per card and needs all its experts in VRAM. "
+         "Empty: every layer that fits above the group's VRAM floor. 0: off."},
+    {.key = "XEN_DS_GROUP_CHECK", .label = "Prompt group wire checks (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 0, .hi = 2, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash checks wire errors at group completion (0), after pass A (1), or after both passes (2). Resident PP2 "
+         "and hybrid TP8 default to 0 without profiling. CPU pools default to 1 on TP2 and 2 otherwise."},
+    {.key = "XEN_DS_PASSB_DRAIN", .label = "Prompt group wait after pass B (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash can wait after each pass B. This defaults to off for resident PP2 and hybrid TP8 without profiling. "
+         "XEN_DS_GROUP_CHECK=2 always waits."},
+    {.key = "XEN_DS_PROMPT_STREAM", .label = "Prompt group stream (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash enables grouped XMX on fully resident PP2 and TP8 when free VRAM allows. Unset: on for resident PP2 and TP8, off "
+         "for cold-tier loads. 1: also enables cold expert VRAM ring streaming (needs XEN_DS_PROMPT_STREAM_XCHG with live exchange). 0: off."},
+    {.key = "XEN_DS_PROMPT_STREAM_MIB", .label = "Prompt stream ring (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 64, .empty_ok = true}, .unit = "MiB", .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: VRAM per card for the ring and the stream's buffers, taken out of the hot-set budget at "
+         "load. Empty: 1536. At least 64."},
+    {.key = "XEN_DS_PROMPT_STREAM_EXPERTS", .label = "Prompt stream in expert passes (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: expert passes instead of row passes, as GLM-5.3-Flash's XEN_PROMPT_STREAM_EXPERTS. "
+         "Unset: on for resident grouped XMX, off for cold streaming. 0: row passes."},
+    {.key = "XEN_DS_PROMPT_STREAM_OVERLAP", .label = "Prompt stream copies on the copy engine (DeepSeek-V4.1)", .group = Group::prompt,
+     .kind = Kind::toggle, .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: the ring copies run on the copy engine, else on the compute queue. Off by default."},
+    {.key = "XEN_DS_PROMPT_STREAM_XCHG", .label = "Prompt stream with the exchange (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: the stream stays on with the live expert exchange, and each group call rebuilds the hot "
+         "tables. Off by default: the exchange turns the stream off."},
+    {.key = "XEN_DS_PROMPT_STREAM_PASS", .label = "Prompt stream rows per pass (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::integer,
+     .bounds = {.lo = 32, .empty_ok = true}, .unit = "rows", .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash uses one pass per resident group by default. The cold stream defaults to 512 rows per pass. Minimum "
+         "32."},
+    {.key = "XEN_DS_PROMPT_STREAM_RATIO", .label = "Prompt stream layer ratio (DeepSeek-V4.1)", .group = Group::prompt, .kind = Kind::real,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash with XEN_DS_PROMPT_STREAM: a layer streams when its cold pairs are at least this many times its cold experts. "
+         "Empty: 12."},
 };
 
 }  // namespace

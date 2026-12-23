@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the Responses API (POST /v1/responses) on top of the chat path. Stateless: a request is
 // translated into the chat request it means (instructions -> a system message, input items -> messages, flat function
 // tools -> chat tools, text.format -> response_format, reasoning.effort, max_output_tokens), served by the chat
@@ -41,8 +42,8 @@ struct Meta {
 // timings: the request's `timings` object after `usage` (an extension), left out when null.
 std::string response_json(const Meta &m, const char *status, const json::Value *output, const json::Value *usage,
                           const json::Value *timings = nullptr);
-// cached: the input tokens the prefix cache served (input_tokens_details.cached_tokens)
-json::Value usage(long long input, long long cached, long long output, long long reasoning);
+// cached: the input tokens the prefix cache served (input_tokens_details.cached_tokens), source: from where (cache_source)
+json::Value usage(long long input, long long cached, std::string_view source, long long output, long long reasoning);
 
 // The streaming output: a state machine (one item open at a time; a change of kind or of tool call closes
 // the open item). Each call appends SSE events ("event: <type>\ndata: {...}\n\n") to sse.

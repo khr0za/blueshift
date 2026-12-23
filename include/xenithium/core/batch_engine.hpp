@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // The serving engine's step loop over any model that can run several sequences per decode
 // step. Model-agnostic: the model is reached only through StepModel; each arch
 // provides an adapter (qwen38: src/arch/qwen38/step_model.cpp).
@@ -45,14 +46,19 @@
 
 #include <array>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstdint>
+#include <cstdlib>
 #include <deque>
+#include <exception>
 #include <functional>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <unordered_map>
@@ -60,10 +66,104 @@
 #include <vector>
 
 #include "xenithium/core/admission.hpp"
+#include "xenithium/core/conf_rows.hpp"
 #include "xenithium/core/engine.hpp"
+#include "xenithium/core/kv_store.hpp"
 #include "xenithium/core/sampler.hpp"
+#include "xenithium/core/suffix_drafter.hpp"
+#include "xenithium/model/kv_bytes.hpp"
 
 namespace xenithium::core {
+
+// The expected tokens from row d of a lookup chain: the row counts only if it and the d - 1 rows before it match.
+inline double lookup_row_gain(float rate, int d) { return std::pow(static_cast<double>(rate), d); }
+
+// Shares the rows of one PP2 half between its streams. Each stream has one row. Each further row goes to the stream whose
+// next draft is worth most: gain[k][j] is the expected tokens of draft j + 1 of stream k, and falls with j. Rows left over
+// pad a segment (one row count replays one step graph), at most cap[k] rows in all. rows is empty when they do not fit.
+struct Pp2RowShare {
+  std::vector<int> valid;  // the rows of stream k that hold its next token and its drafts
+  std::vector<int> rows;   // the same and the padding
+};
+inline Pp2RowShare pp2_share_rows(const std::vector<std::vector<double>> &gain, const std::vector<int> &cap, int budget) {
+  const size_t n = gain.size();
+  Pp2RowShare s{std::vector<int>(n, 1), {}};
+  int left = budget - static_cast<int>(n);
+  if (left < 0) return s;
+  while (left > 0) {
+    size_t best = n;
+    for (size_t k = 0; k < n; ++k) {
+      const size_t d = static_cast<size_t>(s.valid[k] - 1);
+      if (s.valid[k] >= cap[k] || d >= gain[k].size()) continue;
+      if (best == n || gain[k][d] > gain[best][static_cast<size_t>(s.valid[best] - 1)]) best = k;
+    }
+    if (best == n) break;
+    ++s.valid[best];
+    --left;
+  }
+  s.rows = s.valid;
+  for (size_t k = 0; k < n && left > 0; ++k) {
+    const int add = std::min(left, std::max(0, cap[k] - s.rows[k]));
+    s.rows[k] += add;
+    left -= add;
+  }
+  if (left > 0) s.rows.clear();
+  return s;
+}
+
+// The rows a stream of a PP2 half gets on average (Pp2DecodePipeline::pp2_auto_rows): the most expected tokens per ms.
+// Both halves take the same budget. A cycle runs one half on Stage 0 beside the other half on Stage 1 and lasts as long
+// as the slower stage, so a half that drops rows alone gives its tokens away and saves no time.
+class Pp2RowBudget {
+ public:
+  static constexpr int kMin = 2, kMax = 16, kHold = 32;  // kHold: the timed cycles at one budget before the next move
+  static constexpr int kStale = 1024;  // the cycles after which a budget's time is forgotten
+  // The next half's rows a stream: `start` until the first move, at most hi.
+  int width(int start, int hi) {
+    hi_ = std::clamp(hi, kMin, kMax);
+    const int w = std::clamp(w_ ? w_ : start, kMin, hi_);
+    if (w != w_) since_ = 0;
+    return w_ = w;
+  }
+  // The tokens a stream of this half is expected to gain at w rows a stream.
+  void expect(int w, double tokens) { tok_[w] = tok_[w] > 0 ? tok_[w] + 0.05 * (tokens - tok_[w]) : tokens; }
+  // A cycle with both halves at w rows a stream. True when the budget moves, by one row a stream.
+  bool observe(int w, double ms) {
+    ++cycle_;
+    for (int v = kMin; v <= kMax; ++v)
+      if (cycle_ - seen_[v] > kStale) n_[v] = 0, ms_[v] = 0;
+    seen_[w] = cycle_;
+    if (++n_[w] <= kHold) {
+      ms_[w] += (ms - ms_[w]) / n_[w];
+    } else {  // the cards slow down as they warm up: every budget's time moves with this one's
+      const double f = 1 + 0.05 * (ms / ms_[w] - 1);
+      for (double &v : ms_) v *= f;
+    }
+    if (w != w_ || ++since_ < kHold) return false;
+    int to = w;
+    double top = tok_[w] / ms_[w];
+    const double now = top;
+    for (const int v : {w - 1, w + 1}) {
+      if (v < kMin || v > hi_ || tok_[v] <= 0) continue;
+      // Not timed yet: the live runs' cost, 1.8 rows' worth of time a stream beside its rows. A near tie is tried once.
+      const double rate = tok_[v] / (n_[v] > 0 ? ms_[v] : ms_[w] * (1.8 + v) / (1.8 + w)) * (n_[v] > 0 ? 0.98 : 1.03);
+      if (rate > now && (to == w || rate > top)) to = v, top = rate;
+    }
+    if (to == w) return false;
+    w_ = to;
+    since_ = 0;
+    return true;
+  }
+  double tokens(int w) const { return tok_[w]; }
+  double ms(int w) const { return ms_[w]; }
+  int width() const { return w_; }
+
+ private:
+  int w_ = 0, hi_ = kMax, since_ = 0;
+  int64_t cycle_ = 0, seen_[kMax + 1] = {};  // the cycle that timed each budget last
+  int n_[kMax + 1] = {};
+  double tok_[kMax + 1] = {}, ms_[kMax + 1] = {};
+};
 
 class StepModel {
  public:
@@ -80,6 +180,10 @@ class StepModel {
   virtual int seg_rows_max() const { return max_rows(); }
   virtual int prefill_chunk() const = 0;    // most prompt tokens per prefill call
   virtual void begin(int slot) = 0;         // a fresh sequence on the slot (position 0)
+  // A model call threw e. true = the model recovered (its device and host work is idle, every slot is ready for begin()):
+  // the engine ends every running request with Finish::error and goes on with the queue. false (the default) = e leaves
+  // the engine's loop (the server stops), as before.
+  virtual bool recover(const std::exception &e) { (void)e; return false; }
   // Activation steering. steering_profiles: the bundle's profile names, none without a bundle. steer_begin: the request
   // on a slot, before its prompt's calls (replied: the tokens at the prompt's end it wrote before a preemption);
   // steer_end: it leaves the slot (keep: it comes back under the same id).
@@ -88,6 +192,8 @@ class StepModel {
   virtual void steer_end(int slot, bool keep) { (void)slot, (void)keep; }
   // Optional model metadata; does not influence admission, matching or batching.
   virtual void note_prompt(int,int64_t,int64_t) {}  // slot, input length, logical restored length
+  // The slot continues a cached prefix: its n prompt tokens, which no prefill call gets. For a drafter's token history.
+  virtual void note_restored(int slot, const int32_t *tokens, int64_t n) { (void)slot, (void)tokens, (void)n; }
   // n prompt tokens (1..prefill_chunk) on the slot after what it holds; then prefill_pick /
   // prefill_logits read the row of the last of them. next: the prompt token after these n (-1 =
   // they end the prompt); a drafter needs it for the call's last row.
@@ -163,6 +269,11 @@ class StepModel {
   // verifies each tree's first path as a chain (exact: a tree's leading rows whose parents are the rows before them
   // are a chain). qwen35: a tree step attends densely, so not once a sequence of the step passes the page budget.
   virtual bool verifies_trees(std::span<const int> slots, std::span<const int> rows) const { (void)slots, (void)rows; return true; }
+  // True when the model verifies arbitrary topological parent trees (e.g. verify_tree_mask),
+  // rather than only fixed single- or dual-leaf verify_tree layouts.
+  virtual bool supports_native_tree() const { return true; }
+  // True when the model accepts an engine-injected single-leaf SAM alternate branch on a lone verify step.
+  virtual bool supports_sam_branch() const { return false; }
   virtual int draft_depth(int sequences) const { (void)sequences; return 0; }
   // A lone drafting sequence drafts wide_depth() (> draft_depth(1): a
   // 16-row tree and verify) after a verify that accepted wide_from() or more of its drafts, else draft_depth(1)'s pick;
@@ -173,6 +284,12 @@ class StepModel {
   // ratios at one sequence count are used, to scale the engine's measured time of another depth). 0 = unknown: the
   // adaptive depth then only chooses among the shapes it has measured.
   virtual double spec_cost(int sequences, int rows) const { (void)sequences; (void)rows; return 0; }
+  // depth_fixed: the engine drafts draft_depth(sequences) at that count, whatever adaptive_depth says (a forced depth).
+  // depth_probe: at that count the adaptive depth's exploring steps (two in a row, so that one whole step runs at the
+  // probed depth) draft each depth in [0, draft_depth(sequences)] in turn instead of the full depth: for a model with no
+  // spec_cost, whose lower depths the engine would never time.
+  virtual bool depth_fixed(int sequences) const { (void)sequences; return false; }
+  virtual bool depth_probe(int sequences) const { (void)sequences; return false; }
   // True when the last verify recorded a step graph (a first use of its shape / bound); the adaptive depth then
   // leaves that step out of its measured times.
   virtual bool step_recorded() const { return false; }
@@ -220,9 +337,6 @@ class StepModel {
   virtual void draft_sampling(int slot, uint64_t key, uint64_t pos, float inv_t) { (void)slot, (void)key, (void)pos, (void)inv_t; }
   // Whether requests with min_p or top_p and no top_k are coupled as well (Sampler): it changes what a seed writes.
   virtual bool couples_filtered() const { return false; }
-  // Whether the slot's next drafter passes keep their candidates (draft_cands), set with draft_sampling: on for a
-  // request whose grammar walks its drafts. A drafter decodes none for the other slots.
-  virtual void want_draft_cands(int slot, bool on) { (void)slot, (void)on; }
   virtual void verify(const std::vector<SpecSeg> &segs) { (void)segs; }
   virtual std::vector<std::vector<int32_t>> accept(const std::vector<SpecAccept> &a) { return std::vector<std::vector<int32_t>>(a.size()); }
   // A prefill call in parts: prefill_begin as prefill (n <= prefill_chunk), then
@@ -321,6 +435,9 @@ class StepModel {
   virtual void snap_fork(int dst, int src, int id) { (void)dst, (void)src, (void)id; }
   virtual void snap_free(int id) { (void)id; }
   virtual bool snap_live(int slot) const { (void)slot; return false; }
+  // The shortest prompt that may continue from snapshot id (0: any). deepseek41: a snapshot without the upper layers'
+  // windows serves only a prompt that ends far enough after it to compute every window row that it reads.
+  virtual int64_t snap_prompt_min(int id) const { (void)id; return 0; }
   virtual void resume(int slot) { (void)slot; }
   virtual void kv_trim(int slot, int64_t tokens) { (void)slot, (void)tokens; }
   virtual int64_t kv_held_tokens(int slot) const { (void)slot; return 0; }
@@ -345,6 +462,9 @@ class StepModel {
   virtual int rope_tiers() const { return 1; }
   virtual int64_t rope_tier_limit(int t) const { (void)t; return capacity(); }
   virtual void set_rope_tier(int slot, int t) { (void)slot, (void)t; }
+  // A cold prompt that carries no prefix_mark and fits one prefill call is cut near its end, so that a snapshot
+  // exists for the next request with the same prefix (pc_cut). false: such a prompt leaves none.
+  virtual bool snap_unmarked() const { return false; }
   virtual bool prefix_strict() const { return draft_depth(1) > 0; }
   // Snapshots from inside a prefill call. snap_inside(): the model can; snap_arm(slot,
   // pos) before the slot's next prefill call (pos a multiple of snap_align strictly inside it): the call also captures the
@@ -360,6 +480,48 @@ class StepModel {
   // snap_fork maps dst's pages below the snapshot onto the source's (refcounted) and accepts a dst holding fewer pages
   // than that (BatchConfig::prefix_fork_unshared then reserves the rest after the fork)
   virtual bool kv_fork_shares() const { return false; }
+  // Optional host-RAM prefix archive (1.0 TiB RAM friendly): when a parked slot is evicted from VRAM,
+  // its prefix state can be archived in host RAM and restored onto any free slot later with zero re-prefill.
+  virtual int ram_prefix_capacity() const { return 0; }
+  virtual bool ram_prefix_save(int slot, int64_t pos, std::span<const int32_t> tokens) {
+    (void)slot, (void)pos, (void)tokens;
+    return false;
+  }
+  virtual int ram_prefix_find(std::span<const int32_t> tokens, int64_t min_tokens, int64_t &pos) const {
+    (void)tokens, (void)min_tokens, (void)pos;
+    return -1;
+  }
+  virtual void ram_prefix_restore(int dst, int entry_id) { (void)dst, (void)entry_id; }
+  // ---- the KV store (core/kv_store.hpp): a slot's pages and snapshots as plain bytes ----
+  // The KV tokens this setup holds at full speed: past them the model gives up something it needs (qwen38: the experts
+  // lent into the pool's free pages go back to host memory). Default: the whole pool.
+  virtual int64_t kv_full_speed_tokens() const { return kv_pool_tokens(); }
+  // What a stored file holds of each card, and the text of everything but the settings that its bytes depend on. nullopt:
+  // the model has no store support. Read after the warm-up.
+  struct StoreShape {
+    std::string layout;
+    std::vector<size_t> page_bytes;   // [card]: one 64-token page over every paged buffer
+    std::vector<size_t> state_bytes;  // [card]: one snapshot
+    size_t meta_bytes = 0;            // its host part (StoreState::meta)
+  };
+  virtual std::optional<StoreShape> store_shape() const { return std::nullopt; }
+  // Device memory of card `card` that holds the slot's logical pages [page0, page0 + n), in the file's order: buffer by
+  // buffer, page by page (runs of neighbours joined). Step thread.
+  using StoreRun = model::KvRun;
+  virtual std::vector<StoreRun> store_runs(int card, int slot, int page0, int n) const { (void)card, (void)slot, (void)page0, (void)n; return {}; }
+  // Step thread: what the slot still owes its pages is submitted; the function returned waits (any thread) until everything
+  // submitted so far is on the cards. A store_read of those pages calls it first.
+  virtual std::function<void()> store_fence(int slot) { (void)slot; return [] {}; }
+  // Copies between the runs and host memory. Any thread, several at once; done when it returns.
+  virtual void store_read(int card, const std::vector<StoreRun> &from, char *to) { (void)card, (void)from, (void)to; }
+  virtual void store_write(int card, const std::vector<StoreRun> &to, const char *from) { (void)card, (void)to, (void)from; }
+  // A snapshot's bytes (host[card]: StoreShape::state_bytes each; meta: StoreShape::meta_bytes). store_state_new(): a
+  // snapshot id for bytes from the store. After wait() the caller fills them, then store_state_meta() on the step thread
+  // makes it a snapshot that snap_restore takes. The meta says how to read the host bytes: both must be of one save.
+  using StoreState = model::SnapBytes;
+  virtual StoreState store_state(int id) { (void)id; return {}; }
+  virtual StoreState store_state_new() { return {}; }
+  virtual void store_state_meta(int id, const std::string &meta) { (void)id, (void)meta; }
   // A line for the engine's periodic log (BatchConfig::log_interval_s), printed after it: the model's own counters over
   // the same interval (qwen38: XEN_EXPERT_STATS). step_ms: the interval's median decode step; tokens: generated in it.
   // Empty = nothing to print.
@@ -447,6 +609,15 @@ struct BatchConfig {
   double lend_park_s = 3600;
   std::string lend_pressure = "kv";
   double lend_grace_s = 60;
+  // Admission: a request starts beside running ones only while its prompt and min(max_tokens, kv_admit_reply) fit below
+  // StepModel::kv_full_speed_tokens with what those hold and may still write; parked sequences leave first, whatever
+  // lend_pressure says. A request alone always starts. false = up to the whole pool.
+  bool kv_admit_full_speed = true;
+  int32_t kv_admit_reply = 8192;
+  // The KV store (core/kv_store.hpp): its folder (empty = off), limits and the settings' part of the layout.
+  std::string kv_store_dir;
+  double kv_store_disk_gib = 800, kv_store_ram_gib = 64, kv_store_days = 14;
+  std::string kv_store_layout;
   // The draft depth of a speculative step chosen from the running requests' acceptance
   // (per request: an average of each draft position's acceptance given the ones before it, over its recent steps) and the
   // engine's own step times per (sequences, rows per sequence): the depth in [0, StepModel::draft_depth(n)] with the most
@@ -478,7 +649,96 @@ struct BatchConfig {
   // chance is learned per (draft position, the drafter's probability of it). Lossless: the rows only decide how many
   // drafts a verify can keep. false = off.
   bool conf_rows = false;
+  // env XEN_CONF_LOGIT_BINS (with conf_rows): bin draft probabilities on logit(q) (16 bins over [-4, 9]) instead of
+  // 10 linear q bins, giving resolution above q = 0.9. Lossless.
+  bool conf_logit_bins = false;
+  // Cohort prefill draining (XEN_PREFILL_COHORT): when >= 2 prompts arrive together while nothing is decoding, finish
+  // prefilling that cohort in full chunks without slicing or interleaving decode, then enter lockstep batched decode.
+  // Decoding streams wait for a cohort only when they are fewer than its prompts and each prompt has at most 256
+  // tokens left (the tails of a cached burst). Bounded to requests admitted in the cohort. false = legacy loop.
+  bool prefill_cohort = false;
+  // Short-prompt prefill coalescing (XEN_PF_COALESCE_MS 0..2000, XEN_PF_COALESCE_MIN 2..16): while other streams
+  // decode, briefly hold a small waiting set of short mergeable prompts so staggered arrivals coalesce into one merged
+  // prefill call. Never holds when nothing decodes (0 ms at 1u), when an unmergeable prompt waits, or past the cap.
+  double pf_coalesce_ms = 0;
+  int pf_coalesce_min = 4;
+  // Batch-aware draft depth cap per active batch size N (1-indexed: batch_depth_cap[N] >= 0 caps m_.draft_depth(N)),
+  // parsed from XEN_BATCH_DEPTHS (e.g. "1:8,2:7,4:6,8:5" or positional "7,7,5,4"). Empty = use model table unchanged.
+  std::vector<int> batch_depth_cap;
+  // Confidence early-stop threshold for chain verify steps (XEN_DRAFT_CONF_CUT in [0, 1)): when > 0 and drafter
+  // probabilities are present, trim trailing chain drafts from the first position with prob < draft_conf_cut. Lossless.
+  float draft_conf_cut = 0.0f;
+  // Reset lone-stream (N = 1) adaptive draft depth to full depth when the active single request changes, avoiding
+  // carrying a previous low-acceptance prompt's lowered depth into a new prompt for depth_hold steps. Lossless.
+  bool depth_reset_on_new_req = false;
+  // Mixed-load ITL guard (Basalt prompt_window + decode_gaps): while active requests decode, cap single
+  // prefill calls at itl_max_prefill_rows (preventing 2,048..4,095-token PP2 stalls), enforce a decode wall-time
+  // floor via prefill_share (default 0.50 when itl_guard is on), and attribute decode gaps above itl_gap_warn_ms.
+  bool itl_guard = false;
+  double prefill_share = 0.0;       // (0, 1); 0 = XEN_PREFILL_SHARE env, else 0.50 when itl_guard is on
+  int itl_max_prefill_rows = 1024;  // hard single-call row cap while others decode when itl_guard is on
+  double itl_gap_warn_ms = 200.0;   // GapWarnings ITL attribution threshold in ms (0 = off)
 };
+
+// Parse XEN_PF_COALESCE_MS (integer 0..2000, default 0) and XEN_PF_COALESCE_MIN (integer 2..16, default 4).
+template <class Get>
+void pf_coalesce_parse(Get get, double &ms, int &min_n) {
+  ms = 0;
+  min_n = 4;
+  auto parse_int = [](const char *name, const char *v, long lo, long hi) -> int {
+    char *end = nullptr;
+    const long n = std::strtol(v, &end, 10);
+    if (end == v || *end != '\0' || n < lo || n > hi)
+      throw std::invalid_argument(std::string(name) + "=" + v + ": integer in " + std::to_string(lo) + ".." + std::to_string(hi));
+    return static_cast<int>(n);
+  };
+  if (const char *v = get("XEN_PF_COALESCE_MS"); v && *v) ms = static_cast<double>(parse_int("XEN_PF_COALESCE_MS", v, 0, 2000));
+  if (const char *v = get("XEN_PF_COALESCE_MIN"); v && *v) min_n = parse_int("XEN_PF_COALESCE_MIN", v, 2, 16);
+}
+
+// Parse XEN_BATCH_DEPTHS ("1:8,2:7,4:6,8:5" or positional "7,7,5,4") into a 1-indexed depth-cap table (size <= 65).
+inline std::vector<int> batch_depths_parse(const char *s) {
+  std::vector<int> out;
+  if (s == nullptr || s[0] == '\0') return out;
+  std::vector<std::pair<int, int>> pairs;
+  int pos = 1;
+  const char *p = s;
+  while (*p) {
+    while (*p == ' ' || *p == '\t' || *p == ',') ++p;
+    if (!*p) break;
+    char *end = nullptr;
+    const long a = std::strtol(p, &end, 10);
+    if (end == p) throw std::invalid_argument(std::string("XEN_BATCH_DEPTHS=") + s + ": expected integer");
+    p = end;
+    int batch = pos, depth = static_cast<int>(a);
+    if (*p == ':') {
+      ++p;
+      const long b = std::strtol(p, &end, 10);
+      if (end == p) throw std::invalid_argument(std::string("XEN_BATCH_DEPTHS=") + s + ": expected depth after ':'");
+      p = end;
+      batch = static_cast<int>(a);
+      depth = static_cast<int>(b);
+    } else {
+      ++pos;
+    }
+    if (batch < 1 || batch > 64 || depth < 0 || depth > 15)
+      throw std::invalid_argument(std::string("XEN_BATCH_DEPTHS=") + s + ": batch in 1..64, depth in 0..15");
+    pairs.emplace_back(batch, depth);
+    while (*p == ' ' || *p == '\t') ++p;
+    if (*p && *p != ',') throw std::invalid_argument(std::string("XEN_BATCH_DEPTHS=") + s + ": expected ','");
+  }
+  if (pairs.empty()) return out;
+  std::sort(pairs.begin(), pairs.end(), [](const auto &x, const auto &y) { return x.first < y.first; });
+  const int max_b = pairs.back().first;
+  out.assign(static_cast<size_t>(max_b + 1), -1);
+  for (const auto &[b, d] : pairs) out[static_cast<size_t>(b)] = d;
+  int carry = -1;
+  for (int b = 1; b <= max_b; ++b) {
+    if (out[static_cast<size_t>(b)] >= 0) carry = out[static_cast<size_t>(b)];
+    else out[static_cast<size_t>(b)] = carry;
+  }
+  return out;
+}
 
 // A scratch request of the warm-up: its output is dropped.
 struct WarmRequest {
@@ -498,6 +758,8 @@ class BatchEngine final : public Engine {
   void cancel(uint64_t id) override;
   Stats stats() const override;
   std::vector<SlotInfo> slots() const override;
+  std::vector<SessionInfo> sessions() const override;
+  bool delete_session(const std::string &id) override;
   const ModelInfo &model() const override { return cfg_.model; }
   // Warm-up before serving: the first use of a shape pays one-time costs
   // (the first prefill call, step / drafter graph recording). Runs the waves through the step
@@ -512,6 +774,19 @@ class BatchEngine final : public Engine {
   // Rows of the next prefill call while requests decode (the stall budget through the cost model).
   int budget_rows() const;
   std::pair<double, double> pf_fit() const;  // prefill call ms = a + b rows, from the recent calls
+  // Mixed-load ITL telemetry and gap attribution (GapWarnings).
+  struct ItlStats {
+    uint64_t decode_gaps = 0;
+    uint64_t warnings = 0;
+    uint64_t warn_prefill = 0;
+    uint64_t warn_restore = 0;
+    uint64_t warn_decode = 0;
+    uint64_t pf_holds = 0;
+    uint64_t pf_clamped_calls = 0;
+    double max_gap_ms = 0.0;
+    double max_prefill_ms = 0.0;
+  };
+  ItlStats itl_stats() const;
 
  private:
   // A prompt token's logprob target: an image id (>= the vocabulary) scores the image token (the input id of an image
@@ -527,8 +802,14 @@ class BatchEngine final : public Engine {
     bool held = false;
     uint64_t hold_id = 0;
     int64_t hold_len = -1;
+    std::unique_ptr<KvChain> chain;  // the KV store's page hashes of the prompt (null: no store)
+    int64_t store_end = 0;  // the prompt's first image position: nothing past it is stored
+    bool forget = false;    // its session was deleted
   };
   struct Req {
+    ~Req() {
+      if (sam_ready.valid()) sam_ready.wait();
+    }
     uint64_t id = 0;
     std::vector<int32_t> prompt;
     SamplingParams params;
@@ -562,19 +843,30 @@ class BatchEngine final : public Engine {
     bool aborted = false;  // its split prefill call was dropped (the slot's live state is undefined)
     bool inputs_ready = false;  // its prompt's input work is done (StepModel::prefill_inputs_begin)
     bool pc_dropped = false;  // finished, its pages taken in this loop's KV check: nothing to park
+    // the KV store (batch_engine_store.cpp)
+    std::unique_ptr<KvChain> chain;  // null: no store
+    int64_t store_end = 0;
+    int64_t stored_to = 0;  // the blocks below are in the store (or on their way)
+    CacheSource source = CacheSource::none;  // of `cached`
+    bool forget = false;
     // draft position j's acceptance given j - 1 accepted (-1: unseen); 15 positions (kDepthMax)
     float acc_p[15] = {-1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f};
     int acc_n[15] = {};  // its observations
-    // lookup drafting (BatchConfig::lookup): the request's tokens (prompt, then each emitted one), the index of its
-    // `lookup`-token windows (hash -> the position after the latest occurrence whose next token is known), the proposals
-    // not yet scored (position, tokens), each drafter's recent yield (tokens per step) and whether this step's drafts are
-    // the lookup's
-    std::vector<int32_t> lk_hist;
-    std::unordered_map<uint64_t, int32_t> lk_idx;
-    size_t lk_indexed = 0;  // windows ending before this position are in lk_idx
-    std::deque<std::pair<size_t, std::vector<int32_t>>> lk_pend;
-    float lk_yield = 1.f, df_yield = 4.f;
-    bool lk_used = false;
+    // Dual-order SAM suffix drafting (BatchConfig::lookup): per-slot SuffixDrafter indexing prompt + emitted
+    // tokens in host RAM (async prompt ingestion overlapped with GPU prefill), pending proposals for acceptance-rate
+    // scoring, unbiased drafter yield tracker, and hybrid SAM tail/branch metadata.
+    struct SamPending {
+      size_t pos = 0;
+      std::vector<int32_t> prop;
+    };
+    std::unique_ptr<SuffixDrafter> sam;
+    std::future<void> sam_ready;  // async prompt indexing overlapped with GPU prefill
+    std::deque<SamPending> sam_pend;
+    float df_yield = 2.5f;
+    uint32_t df_obs = 0;
+    bool lk_used = false;    // whole draft chain came from SAM
+    int lk_tail = 0;         // trailing SAM propose_after tokens appended behind neural drafts
+    bool lk_branch = false;  // SAM injected a sibling leaf into a 1-leaf verify tree
     bool lay_draft = false;  // drafting in pick_layout's last layout (kept unless another leads by kLayStick)
     bool lay_deep = false;  // in pick_deep's deeper class (kept likewise)
     std::vector<float> conf;  // its drafts' probabilities under the drafter (StepModel::draft_probs; empty: unknown)
@@ -591,6 +883,17 @@ class BatchEngine final : public Engine {
     bool has_lp = false;
   };
 
+  // A request whose cache the KV store brings to its slot. The slot is neither free nor active meanwhile.
+  struct Loading {
+    std::unique_ptr<Req> req;
+    std::shared_ptr<KvLoad> load;
+    KvState state;
+    int slot = -1;
+    int snap = -1;  // the snapshot its state goes into
+    std::shared_ptr<std::string> meta = std::make_shared<std::string>();  // its host part, from the file
+    clock::time_point t0;
+  };
+
   void loop();
   bool is_stop(const Req &r, int32_t tok) const;
   // Emits token `tok` for r (appends to ev); returns the finish reason (none = continues).
@@ -604,6 +907,7 @@ class BatchEngine final : public Engine {
   int cands_for(const std::vector<const Req *> &reqs) const;
   static constexpr int kDevLpTop = 20;  // the most top_logprobs the model's records carry (kernels::kLpMaxTop)
   void retire(size_t i, Finish f);
+  void fail_active(const std::string &what);  // after StepModel::recover
   // pages for the next decode step of the requests in cand (indexes in active_), oldest admitted first; when
   // the pool is out, the youngest other request is preempted (marked; pages released now). A request no preemption can
   // serve ends with length (appended to done). Returns the requests that decode this step.
@@ -648,6 +952,10 @@ class BatchEngine final : public Engine {
   // else the model's draft_pass_ms difference to a measured depth). Held as pick_layout's (kLayMargin, depth_hold).
   void pick_deep(const std::vector<size_t> &going, int d, std::vector<int> &depth);
   double ver_est(int N, int rows) const;  // the verify of N segments and `rows` rows: measured, else a measured neighbour scaled by the model's cost, else 0
+  // the window water-fill and its row trim (StepModel::spec_cost_rows > 0)
+  static constexpr int kGainObs = 4;  // a request's drafted steps before its own acceptance values its rows
+  double het_step_ms(int N, int rows, bool drafting) const;
+  double row_gain(const Req &r, int d, bool lookup) const;
   double deep_ms_[kSeqMax + 1][kDepthMax + 1] = {};  // EMA of the accept's ms per (sequences, deepest draft after it)
   int deep_n_[kSeqMax + 1][kDepthMax + 1] = {};
   int cur_k2_[kSeqMax + 1] = {}, cur_d2_[kSeqMax + 1] = {};  // the held deeper class (0 requests: none)
@@ -659,15 +967,20 @@ class BatchEngine final : public Engine {
   // unseen; the position's engine-wide mean glob_p_ then stands in); conf_tokens: a request's expected tokens at d
   // drafts by them; conf_observe: a verify's outcome; conf_layout: the step's rows per request (dec's order) from the
   // model's layout set, false = the mode does not apply to this step (rr stays).
-  static constexpr int kConfBins = 10;
-  float conf_p_[kDepthMax][kConfBins];
+  static constexpr int kConfBins = 10;  // (BatchConfig::conf_logit_bins: conf::kLogitBins, 16; the table holds the larger)
+  float conf_p_[kDepthMax][conf::kBinsMax];
+  bool conf_fit_ = false;  // the halves of PP2 x TP4 share their rows by fit_ in place of conf_p_ (set by loop())
+  conf::Fit<kDepthMax> fit_;
   double conf_tokens(const Req &r, int d) const;
   void conf_observe(const Req &r, int drafted, int accepted);
   bool conf_layout(const std::vector<size_t> &dec, const std::vector<int> &drafts_held, std::vector<int> &rr) const;
-  // lookup drafting: index r.lk_hist's new windows, score the pending proposals, and propose up to k tokens after it
-  void lk_index(Req &r);
-  void lk_score(Req &r);
-  std::vector<int32_t> lk_propose(Req &r, int k);
+  int eff_draft_depth(int n) const;
+  void trim_drafts_by_conf(Req &r) const;
+  // Dual-order SAM suffix drafting helpers.
+  int sam_min_match() const;
+  void sam_sync(Req &r);
+  void sam_score(Req &r);
+  void sam_extend_or_branch(Req &r, const SuffixProposal &direct, int going, int seg_cap);
   double spec_ms_[kSeqMax + 1][kDepthMax + 2] = {};  // EMA of a spec step's ms per (sequences, rows per sequence)
   static constexpr int kWarmSteps = 2;
   int step_n_[kSeqMax + 1][kDepthMax + 2];  // timed steps per shape; < 0: warm-up steps still to skip (constructor)
@@ -675,10 +988,20 @@ class BatchEngine final : public Engine {
   uint64_t depth_since_[kSeqMax + 1] = {};  // spec_steps_ at the last change
   float glob_p_[kDepthMax] = {-1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f, -1.f};  // every request's, the prior of a new one
   uint64_t spec_steps_ = 0;
+  uint64_t last_lone_id_ = 0;  // previous N = 1 decoding request id (BatchConfig::depth_reset_on_new_req)
+  bool cohort_prefill_ = false;  // BatchConfig::prefill_cohort active
+  uint64_t cohort_max_id_ = 0;   // highest request id in the current prefill cohort
   // The prefix cache. place: a free slot for a prompt (positions [0, need) of pages), continuing the longest
   // cached prefix when use_cache: returns the slot and sets start (prompt tokens already on it), or -1 (the pages are not
   // free even after evicting parked sequences: nothing changed).
-  int place(const std::vector<int32_t> &prompt, int64_t need, bool use_cache, int64_t &start, int tier);
+  // reply: the tokens it may still generate (admission's reserve). chain: the KV store may bring the prefix; `load` is then
+  // set and start is where the request continues once it is there.
+  struct Placed {
+    int64_t start = 0;
+    CacheSource source = CacheSource::none;
+    std::unique_ptr<Loading> load;
+  };
+  int place(const std::vector<int32_t> &prompt, int64_t need, bool use_cache, int64_t reply, const KvChain *chain, Placed &out, int tier);
   // the smallest YaRN tier holding n tokens plus room to grow: the rest of max_tokens up to a quarter of the
   // tier, and at least a page and the step's writes ahead (rem: the tokens it may still generate)
   int tier_for(int64_t n, int64_t rem) const;
@@ -686,6 +1009,7 @@ class BatchEngine final : public Engine {
     int64_t pos = 0;
     int id = -1;
     bool mark = false;  // at a request's cut (pc_cut) or its prompt's end (kept over the plain call-end ones)
+    int64_t min_prompt = 0;  // StepModel::snap_prompt_min
   };
   struct SlotCache {
     std::vector<int32_t> hist;  // parked: the tokens behind the slot's state, and the one after them (pc_park)
@@ -695,12 +1019,14 @@ class BatchEngine final : public Engine {
     std::chrono::steady_clock::time_point parked{};  // when it was parked (lend_park_s / lend_grace_s)
     int tier = -1;  // the YaRN tier of its sequence (a prefix is reused in that tier only)
     int64_t pend = -1;  // parked: its last prompt's length (prefix_slot_reserve; -1: none)
+    std::string session;  // parked: its last request's session_id
+    int64_t last_used_ms = 0;  // parked: Unix ms
   };
   const Req *busy(int slot) const;  // the active request on the slot (null: free)
   bool is_free(int slot) const;
   int64_t pc_tip(int slot) const;   // the furthest position the slot's cache continues from (-1: nothing)
   void pc_park(Req &r, Finish f);   // a retired request's slot keeps its sequence
-  void pc_evict(int slot);          // a free slot's cache and pages dropped
+  void pc_evict(int slot, bool archive = true);  // a free slot's cache and pages dropped (optionally archived to host RAM)
   void pc_drop(int slot, int64_t above);  // snapshots past a position dropped (the slot writes there next)
   void pc_free_snaps(int slot);     // every snapshot of the slot
   void pc_snapshot(int slot, int64_t pos, bool mark, bool inside = false);  // inside: the call's capture (snap_take)
@@ -722,6 +1048,20 @@ class BatchEngine final : public Engine {
   void lend_park_timeout();
   void lend_pressure(int slot, int64_t tokens, int keep_a, int keep_b);
   double lend_park_wait_s() const;  // seconds until the next park timeout (< 0: none pending)
+  // ---- the KV store (batch_engine_store.cpp) ----
+  void store_open();
+  void store_prepare(Submit &s);  // submitting thread: the prompt's keys, the chats other servers wrote
+  int64_t store_blocks(Req &r, const std::vector<int32_t> &tokens, int64_t end);  // queues the whole blocks below end; the position reached
+  void store_commit(Req &r);      // its chat's record and states: an answer ended or the slot is given up
+  void store_settle(int slot);    // before the slot's pages change hands
+  std::optional<KvHit> store_find(const std::vector<int32_t> &prompt, const KvChain &chain, int tier, int64_t more_than) const;
+  std::unique_ptr<Loading> store_load(int slot, const KvHit &hit);  // null: every snapshot in use
+  void store_finish_loads();      // requests whose cache arrived become active; a failed one goes back to resume_
+  std::unique_ptr<Req> store_unload(size_t i);  // loading_[i] given up: its slot is free, its pages are back
+  void store_forgets(const std::vector<std::string> &ids);  // deleted sessions
+  void store_stop();              // the step thread's end
+  size_t running_now() const { return active_.size() + loading_.size(); }
+  int64_t admit_reserve(const Req &r) const;  // pages (tokens) an admitted request may still take under kv_admit_full_speed
   void pc_clear();                  // every cache (the warm-up's end)
   void pc_stats();
 
@@ -734,12 +1074,15 @@ class BatchEngine final : public Engine {
   std::condition_variable cv_;
   std::vector<Submit> submits_;
   std::vector<uint64_t> cancels_;
+  std::vector<std::string> forgets_;  // sessions deleted (delete_session)
+  bool store_event_ = false;  // a KV store load ended
   bool stop_ = false;
 
   mutable std::mutex stats_mu_;
   Stats stats_;
   LoopClock loop_clock_;              // under stats_mu_
   std::vector<SlotInfo> slots_pub_;  // under stats_mu_: the active requests as of the last loop
+  std::vector<SessionInfo> sessions_pub_;  // under stats_mu_: the sessions on the cards as of the last loop
   // The step thread's phase while it is in scope (a prefill call, a snapshot copied back), the one before it after.
   class PhaseScope {
    public:
@@ -759,6 +1102,11 @@ class BatchEngine final : public Engine {
   std::deque<Submit> waiting_;
   std::vector<std::unique_ptr<Req>> active_;
   std::deque<std::unique_ptr<Req>> resume_;  // preempted requests, readmitted before waiting_
+  std::vector<std::unique_ptr<Loading>> loading_;
+  bool ended_ = false;  // a request ended after this pass's admission: its slot is free for one that waits
+  std::unique_ptr<KvStore> store_;           // null: off
+  StepModel::StoreShape store_shape_;
+  bool warming_ = false;                     // warm_up runs: no store
   bool kv_shared_ = false;                   // the model's slots share a KV pool
   std::vector<int> free_slots_;
   bool pc_on_ = false;                       // the prefix cache
@@ -822,9 +1170,13 @@ class BatchEngine final : public Engine {
   std::unique_ptr<Pool> pool_;
   // status line
   clock::time_point log_at_;
-  clock::time_point last_step_end_;  // the last decode step's end (XEN_PF_LOG)
-  double pf_credit_ms_ = 0;          // XEN_PREFILL_SHARE: prefill time credit while others decode
-  clock::time_point pf_loop_t_{};    // XEN_PREFILL_SHARE: when the previous loop decided
+  clock::time_point last_step_end_;  // the last decode step's end (XEN_PF_LOG, GapWarnings)
+  double pf_credit_ms_ = 0;          // XEN_PREFILL_SHARE / ITL guard: prefill time credit while others decode
+  clock::time_point pf_loop_t_{};    // when the previous loop decided prefill credit
+  double gap_prefill_ms_ = 0;        // prefill wall time accumulated since last decode step
+  double gap_restore_ms_ = 0;        // prefix restore/fork wall time accumulated since last decode step
+  ItlStats itl_stats_;               // under stats_mu_
+  void observe_decode_gap(double step_ms);
   std::vector<double> step_ms_;
   // The last decode steps' ms, for the prompt-part length. A ring: recent_steps_ counts the steps written since the
   // engine last had no decoding request (the ring holds the last min(recent_steps_, kRecentSteps) of them).

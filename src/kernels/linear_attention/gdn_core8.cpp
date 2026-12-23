@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the GDN decode core's 8-row instances (an 8-row verify of one sequence for the DFlash 2
 // drafter, its draft trees, and every step after an accept of more than 4 rows), and the 8-row tree instance run as
 // calls over a 9-16-row segment (CHUNK). Compiled at 128 GRF with the other static kernels: the staged rows live in

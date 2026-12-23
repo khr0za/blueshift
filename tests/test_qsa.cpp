@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Gate for QSA decode (kernels/attention/qsa.hpp; the host-only rotary / YaRN / int8 code checks are in
 // test_qsa_host.cpp): the exact top-k select (one launch and chunked + merge, to 262,144 blocks), and the whole decode block over
 // a history past the 2,048-token budget, teacher-forced stage by stage:
@@ -2066,6 +2067,32 @@ void test_every(xenithium::Fabric &f, const Model &m, k::QsaKv kv, const char *t
   free_card(f, e);
 }
 
+// Centred V (QsaWeights::v_mean): all-zero means == no means, bit for bit (the finish's added launch form changes
+// nothing by itself); means with another KV refuse.
+void test_v_mean_zero(xenithium::Fabric &f, const Model &m, const char *tag) {
+  const auto plan = make_plan(2400, 77);
+  const auto run = [&](const Model &mm) {
+    Card d = make_card(f, 0, mm, 1, k::QsaKv::i8v4, 1, false, 0);
+    Trace t = run_plan(d, mm, plan, 1000, 0, {}, nullptr, nullptr, nullptr, nullptr);
+    free_card(f, d);
+    return t;
+  };
+  Model zero = m;
+  zero.vmean.assign(static_cast<size_t>(m.s.kv_heads) * 256, 0.f);
+  const Trace a = run(m), b = run(zero);
+  expect(a.out == b.out && a.attn == b.attn && a.sel == b.sel, std::string(tag) + ", int8-v4 KV: all-zero V means == no means: out, attn, selection, bit for bit");
+  Card e = make_card(f, 0, m, 1, k::QsaKv::i8, 1, false, 0);
+  e.w.v_mean = static_cast<const float *>(e.dev(f, 0, 2 * 256 * 4));
+  bool refused = false;
+  try {
+    k::qsa_decode(*e.q, e.s, 4, e.x, e.w, e.c, e.rope, k::QsaStep{e.pos, 4}, e.sc, nullptr, 0, e.out);
+  } catch (const std::invalid_argument &) {
+    refused = true;
+  }
+  expect(refused, "V means with the int8 KV: qsa_decode refuses");
+  free_card(f, e);
+}
+
 // XEN_TEST_QSA_ONLY=a,b,...: run only these sections (default: all of them)
 bool section(const char *name) {
   const char *e = std::getenv("XEN_TEST_QSA_ONLY");
@@ -2250,9 +2277,13 @@ int main() {
     }
     // The six-q-head attention instance (four cards' 6 of a kv head's 12) on one card: a 12 q / 2 kv head model, every
     // head of a kv head in one work-group as at TP4 (the same instance and bits per head), against the references.
+    // int8-v4 rows also run the integer-XMX prefill's 6-head instance (test_rows: qsa_pf_xmx_fits): at 6, rows of 7 to
+    // 43 tokens (one ragged step, items without a token, a last slice of one row); at 2,000, ragged last steps before
+    // the 512-block budget and 1 to 3 tokens past it; each followed by a decode step.
     if (section("g6")) {
       const Model m6 = make_model(2560, 21, 12), im6 = make_int_model(2560, 23, 12);
       for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_decode(f, m6, kv, "group 6 (h 2560, 12 q / 2 kv heads)");
+      test_rows(f, im6, k::QsaKv::i8v4, 6, 37, "group 6, integer data,");
       for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_rows(f, im6, kv, 2000, 300, "group 6, integer data,");
     }
     // Qwen4-35B-A3B's group: 16 q / 2 kv heads = 8 q heads per kv head, one 8-row DPAS call (one card: 2 kv heads x 8; two
@@ -2272,7 +2303,7 @@ int main() {
         for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_trees(f, 1, m8, kv, {1500, 9000}, "group 8 trees");
       if (section("g8-rows")) {
         const Model im8 = make_int_model(2048, 33, 16);
-        test_rows(f, im8, k::QsaKv::i8, 6, 37, "group 8, integer data,");
+        for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::i8v4}) test_rows(f, im8, kv, 6, 37, "group 8, integer data,");  // (int8-v4: g6's short xmx rows at 8 heads)
         for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16, k::QsaKv::i8v4}) test_rows(f, im8, kv, 2000, 300, "group 8, integer data,");
       }
       if (section("g8-mrope")) {  // M-RoPE rows at block-aligned and unaligned starts, short and long calls
@@ -2290,6 +2321,7 @@ int main() {
     if (section("vmean")) {
       const k::QsaKv v4 = k::QsaKv::i8v4;
       const Model mm = with_v_means(model, 41);
+      test_v_mean_zero(f, model, "model dims");
       test_decode(f, mm, v4, "V means, model dims");
       test_segments(f, mm, v4, "V means, int8-v4 KV:");
       test_every(f, mm, v4, "V means");

@@ -1,4 +1,5 @@
-// xenithium-probe: hardware and kernel measurements on the cards.
+// Changed by khr0za.
+// blueshift-probe: hardware and kernel measurements on the cards.
 // devices Level Zero topology (cards, EU geometry, peer access)
 // bw [--device N] [--mib M] [--iters I] plain VRAM read: the floor every kernel is judged by
 // w4 [--device N] [--n N] [--k K] [--iters I] [--ksplit S] int4 W4A16 M=4 GEMM vs its floor
@@ -65,6 +66,8 @@
 // timestamp clock idle / loaded, then per core-count-dependent launch choice and shape every candidate form timed
 // in one interleaved run, the form the engine picks here against the fastest (AGREES / DIFFERS by x %), the
 // outputs bit-equal (exit 1 if not) or, for a bit-changing field, its largest difference; a pasteable block last
+// glm53 --model DIR [...] the GLM-5.3-Flash device model on two cards: prompt, decode, fed and golden checks (glm53.cpp)
+// deepseek41 --model DIR [...] the DeepSeek-V4.1-Flash device model on two cards: the same checks, perplexity (deepseek41.cpp)
 // model --model DIR [--ppl FILE] [--rows 1,4] [--generate N] [--at P] [--context N] [--kv-bytes 1|2] [--kv-v4 0|1] [--kv-v4-centre 0|1] [--kv-split heads|tokens] [--hot N] [--verify 0|1]
 // [--routes-out F] [--hot-rank F] [--reserve GIB] [--lp-out DIR] [--lp-ref F,F] [--bf16 PAT,PAT] [--moe-down-bf16 0|1] [--moe-dn-ks N] [--graphs 0|1]
 // [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--expert-cache N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N]
@@ -1696,7 +1699,7 @@ int cmd_store(const Options &o) {
   so.hot_per_card = hot;
   so.pack_threads = o.threads;
   so.hash = o.verify != 0;
-  if (q38::prepacked_experts_fit(cfg, o.moe_tp, store_spans)) so.native_dir = xenithium::arch::qwen38::native_blob_dir(o.model).value_or("");
+  if (q38::prepacked_experts_fit(cfg, o.moe_tp, store_spans)) so.native_dir = xenithium::arch::qwen38::native_blob_dir(o.model, cfg.int8_experts()).value_or("");
   std::printf("experts: %s, %s\n", o.moe_tp ? ("TP (" + q38::expert_spans_text(cfg, store_spans) + ")").c_str() : "EP",
               so.native_dir.empty() ? "packed at load" : "prepacked (native/)");
   std::printf("placement: %.2f GiB free (live), reserve %.2f GiB, context %lld x %d slot(s), KV %s%s -> budget: %.3f GiB non-expert per card, %lld of %lld experts hot per card%s\n",
@@ -1819,8 +1822,32 @@ int main(int argc, char **argv) {
       return 1;
     }
   }
+  if (argc >= 2 && std::string(argv[1]) == "deepseek41") {  // the DeepSeek-V4.1-Flash device model (deepseek41.cpp)
+    try {
+      return cmd_deepseek41(argc - 2, argv + 2);
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "error: %s\n", e.what());
+      return 1;
+    }
+  }
+  if (argc >= 2 && std::string(argv[1]) == "muse-logits") {  // Muse Glimmer 1.5's logits for scripts/muse_kld.py (muse.cpp)
+    try {
+      return cmd_muse_logits(argc - 2, argv + 2);
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "error: %s\n", e.what());
+      return 1;
+    }
+  }
+  if (argc >= 2 && std::string(argv[1]) == "glm53") {  // the GLM-5.3-Flash device model (glm53.cpp)
+    try {
+      return cmd_glm53(argc - 2, argv + 2);
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "error: %s\n", e.what());
+      return 1;
+    }
+  }
   if (argc < 2) {
-    std::fprintf(stderr, "usage: xenithium-probe devices|bw|w4|dense|pf|load|store|head|hc|moe|gdn|qsa|ple|model|mtp|seqs|serve|tune [--model DIR] [--mtp DIR] [--prompt-len N] [--depth D] [--drafts-ref F] [--mtp-kv-bytes 1|2] [--ppl FILE] [--rows 1,4] [--generate N] [--layers L,L] [--context N] [--seqs N] [--kv-bytes 1|2] [--drafter 0|1] [--hot N] [--verify 0|1] [--routes-out F] [--hot-rank F] [--reserve GIB] [--lp-out DIR] [--lp-ref F,F] [--bf16 PAT,PAT] [--moe-down-bf16 0|1] [--moe-dn-ks N] [--graphs 0|1] [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--expert-cache N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N] [--lp-time N] [--step-rows 4|8] [--two-deep 0|1] [--spec-cap F] [--bucket-gate N] [--bucket-pre 0|1] [--p1-kv-gate A,B] [--layer L] [--threads T] [--device N] [--mib M] [--iters I] [--n N] [--k K] [--ksplit S]\n");
+    std::fprintf(stderr, "usage: blueshift-probe devices|bw|w4|dense|pf|load|store|head|hc|moe|gdn|qsa|ple|model|mtp|seqs|serve|tune [--model DIR] [--mtp DIR] [--prompt-len N] [--depth D] [--drafts-ref F] [--mtp-kv-bytes 1|2] [--ppl FILE] [--rows 1,4] [--generate N] [--layers L,L] [--context N] [--seqs N] [--kv-bytes 1|2] [--drafter 0|1] [--hot N] [--verify 0|1] [--routes-out F] [--hot-rank F] [--reserve GIB] [--lp-out DIR] [--lp-ref F,F] [--bf16 PAT,PAT] [--moe-down-bf16 0|1] [--moe-dn-ks N] [--graphs 0|1] [--moe-tp 0|1] [--hidden-out DIR] [--gen-out F] [--pf-chunk N] [--pf-moe-a8 0|1] [--pf-moe-fast 0|1] [--pf-dense-a8 0|1|2] [--pf-wire fp32|bf16] [--dec-moe-a8 0|1] [--kv-pool N] [--kv-scramble 0|1] [--kv-lend 0|1] [--kv-lend-keep N] [--kv-lend-idle 0|1] [--moe-gu-ks N] [--gdn-scan 0|1] [--pf-cold-stage N] [--pf-fetch N] [--expert-cache N] [--pf-graphs 0|1] [--pf-graph-gate N] [--pf-graph-sizes N,N] [--pf-route-trace F] [--pf-time-only 0|1] [--pf-sweep N,N] [--lp-time N] [--step-rows 4|8] [--two-deep 0|1] [--spec-cap F] [--bucket-gate N] [--bucket-pre 0|1] [--p1-kv-gate A,B] [--layer L] [--threads T] [--device N] [--mib M] [--iters I] [--n N] [--k K] [--ksplit S]\n");
     return 2;
   }
   const std::string cmd = argv[1];
@@ -2015,6 +2042,8 @@ int main(int argc, char **argv) {
     if (cmd == "head") return cmd_head(o);
     if (cmd == "hc") return cmd_hc(o);
     if (cmd == "moe") return cmd_moe_run(o.model, o.layers, o.iters, o.threads);
+    if (cmd == "wirelat") return cmd_wirelat(o.iters);
+    if (cmd == "launch") return cmd_launch(o.iters);
     if (cmd == "w4pf") return cmd_w4pf_llama(o.model, o.layers, o.rows, o.iters, o.threads, g_tp);
     if (cmd == "gqaflint") return cmd_gqa_flint(o.iters, o.context_set ? static_cast<int>(o.context) : 0);
     if (cmd == "moeflint") return cmd_moe_flint(o.model, o.layers == "0,24,47" ? 24 : std::atoi(o.layers.c_str()), o.iters);
@@ -2071,7 +2100,7 @@ int main(int argc, char **argv) {
     std::fprintf(stderr, "unknown command %s\n", cmd.c_str());
     return 2;
   } catch (const std::exception &e) {
-    std::fprintf(stderr, "xenithium-probe: %s\n", e.what());
+    std::fprintf(stderr, "blueshift-probe: %s\n", e.what());
     return 1;
   }
 }

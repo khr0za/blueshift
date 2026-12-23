@@ -1,4 +1,5 @@
-// xenithium-bake: shared pieces of the tool's subcommands.
+// Changed by khr0za.
+// blueshift-bake: shared pieces of the tool's subcommands.
 #pragma once
 
 #include <cstdlib>
@@ -65,5 +66,8 @@ int cmd_prompts(const Args &a);
 int cmd_head4_calib(const Args &a);
 int cmd_gdn4_calib(const Args &a);
 int cmd_kld(const Args &a);
+int cmd_gguf_pack(const Args &a);  // gguf_pack.cpp
+int cmd_gguf_pack_ds4(const Args &a);   // gguf_pack_ds4.cpp
+int cmd_gguf_pack_ds41(const Args &a);  // gguf_pack_ds41.cpp
 
 }  // namespace xenithium:bake

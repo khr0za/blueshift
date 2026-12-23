@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the ends of a decode step: embedding in, greedy token out.
 // embed_gather: res[row][s][:] = table[ids[row]][:] for every residual stream s. The table
 // may be pinned host memory (a step reads rows x hidden x 2 bytes over PCIe) or VRAM.
@@ -22,6 +23,7 @@
 #include <cstdint>
 #include <sycl/sycl.hpp>
 
+#include "xenithium/kernels/comm/wait_bound.hpp"
 #include "xenithium/kernels/rows.hpp"  // kMaxRows (kPickMaxRows)
 #include "xenithium/rt/launch_profile.hpp"  // wait_bound_cycles
 
@@ -39,6 +41,9 @@ inline constexpr int kPickChunk = 4096;
 inline constexpr int kPickMaxRows = kMaxRows;
 inline constexpr uint32_t kMailEmpty = 0xFFFFFFFFu;
 
+// logits[row][0, n) = capped_logit of each, in place (kernels/drafter/logit_cap.hpp), ld = n: before any reader of them.
+sycl::event cap_logits(sycl::queue &q, int rows, int n, float *logits, float mult, float cap);
+
 int pick_chunks(int n);  // chunks per row for n columns
 size_t pick_scratch_bytes(int n);
 
@@ -54,11 +59,14 @@ struct PickWire {
   uint32_t *peer_inbox = nullptr;
   int32_t *step = nullptr;
   uint32_t *error = nullptr;
-  uint64_t wait_cycles = rt::wait_bound_cycles(1000);  // >= 1 s
-  uint32_t *peer2_inbox = nullptr;  // four cards: card ^ 2's inbox (null = two cards)
+  uint64_t wait_cycles = step_wait_ticks();
+  uint32_t *peer2_inbox = nullptr;  // four/eight cards: card ^ 2's inbox (null = two cards)
+  uint32_t *peer3_inbox = nullptr;  // eight cards: card ^ 4's inbox (null = two/four cards)
+  uint64_t *winning_keys = nullptr;  // optional local [rows] for a host merge of socket winners
 };
 inline constexpr size_t kPickWireWords = 2 * kPickMaxRows * 2;
 inline constexpr size_t kPickWireWords4 = 2 * kPickWireWords;  // four cards: a region per hop
+inline constexpr size_t kPickWireWords8 = 3 * kPickWireWords;  // eight cards: a region per hop
 
 // logits fp32 [rows][ld]; tokens int32 [rows] (global indices). wire null = one card.
 // Returns the merge launch; chunks_event (optional) receives the first launch's event.

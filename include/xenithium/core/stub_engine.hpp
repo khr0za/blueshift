@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // A GPU-less engine with the real engine's threading and event contract, for
 // developing and gating server/.
 //
@@ -34,6 +35,9 @@ struct StubConfig {
   // A prefix cache: a request continues the longest prefix it shares with an earlier admitted prompt
   // (up to its last token), reported on its first event and counted in the prefix-cache stats
   bool prefix_cache = false;
+  // Reported in the stats as given: a KV pool, its full-speed size, a KV store's counters
+  int64_t kv_pool_tokens = 0, kv_full_speed_tokens = 0;
+  KvStoreStats kv_store;
   AdmissionConfig admission;
 };
 
@@ -49,6 +53,9 @@ class StubEngine final : public Engine {
   Stats stats() const override;
   const ModelInfo& model() const override { return cfg_.model; }
   std::vector<SlotInfo> slots() const override;
+  // The chats it answered (a request that ended, not a cancelled one), all "on the cards"
+  std::vector<SessionInfo> sessions() const override;
+  bool delete_session(const std::string& id) override;
 
  private:
   struct Req {
@@ -73,6 +80,7 @@ class StubEngine final : public Engine {
   bool is_stop_token(const Req& r, int32_t tok) const;
   int32_t free_slot() const;  // the lowest slot number no active request holds
   void publish_slots();        // under stats_mu_
+  void remember_chat(const Req& r);
 
   StubConfig cfg_;
   EventSink* sink_ = nullptr;
@@ -88,6 +96,7 @@ class StubEngine final : public Engine {
   Stats stats_;
   LoopClock loop_clock_;              // under stats_mu_
   std::vector<SlotInfo> slots_pub_;  // under stats_mu_: the slots as of the last step
+  std::vector<SessionInfo> sessions_;  // under stats_mu_: the last used first; an empty id sums up the unnamed chats
 
   std::deque<Submit> waiting_;                // admitted in arrival order or by policy; engine thread only
   std::unordered_map<uint64_t, Req> active_;  // engine thread only

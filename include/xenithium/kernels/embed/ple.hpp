@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · PLE (per-layer n-gram embedding) decode block, every card on its own copy.
 //
 // Semantics (qwen4_exp PLE layer, from config.json and the checkpoint),
@@ -25,6 +26,7 @@
 #include <cstdint>
 #include <sycl/sycl.hpp>
 
+#include "xenithium/kernels/comm/wait_bound.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/embed/ple_ref.hpp"
 #include "xenithium/rt/launch_profile.hpp"  // wait_bound_cycles
@@ -89,7 +91,7 @@ struct PleWait {
   const uint32_t *want = nullptr;  // pinned: the step's number (written before the submission)
   const uint32_t *word = nullptr;  // pinned: the published number (written after the rows)
   uint32_t *error = nullptr;       // pinned
-  uint64_t wait_cycles = rt::wait_bound_cycles(1000);  // >= 1 s
+  uint64_t wait_cycles = step_wait_ticks();
 };
 // rows x emb bf16 elements, emb a multiple of 128.
 sycl::event ple_wait_rows(sycl::queue &q, const PleWait &w, int rows, int emb, const ple_bf16 *emb_host, ple_bf16 *emb_dev);

@@ -1,4 +1,5 @@
-// xenithium-probe internals: the subcommands (one.cpp per op family / model, dispatched by main.cpp) and the
+// Changed by khr0za.
+// blueshift-probe internals: the subcommands (one.cpp per op family / model, dispatched by main.cpp) and the
 // run-wide flags main.cpp's parser sets (defined in flags.cpp). Every probe file includes this instead of declaring
 // its own externs.
 #pragma once
@@ -130,7 +131,7 @@ extern std::string g_pf_graph_sizes;
 extern std::string g_moe_cpu;  // --moe-cpu
 extern int g_moe_cpu_pct, g_moe_cpu_threads, g_moe_cpu_min_cold;
 // --pf-route-trace F: probe model writes every prefill call's MoE inputs and
-// routing to F (XLA1, model.cpp) and exits; xenithium-lookahead scores routing predictors on it.
+// routing to F (XLA1, model.cpp) and exits; blueshift-lookahead scores routing predictors on it.
 extern std::string g_pf_route_trace;
 // --lp-time N: probe serve times only a P-token prefill plain vs with prompt
 // logprobs on the many-row head, N alternating runs each, prints the medians and a hash of the records
@@ -149,6 +150,8 @@ extern bool g_bucket_pre;
 
 // ---- subcommands ---------------------------------------------------------------------------------------------------
 int cmd_moe_run(const std::string &model, const std::string &layers, int iters, int threads);  // moe.cpp
+int cmd_wirelat(int iters);  // wirelat.cpp
+int cmd_launch(int iters);   // launch.cpp
 int cmd_gdn_run(const std::string &model, const std::string &layers, int iters, int threads);  // gdn.cpp
 int cmd_w4load(const std::string &model, const std::string &layers, int iters, int threads);  // qwen35.cpp
 int cmd_w4load_llama(const std::string &model, const std::string &layers, int iters, int threads, int tp);  // llama.cpp
@@ -189,6 +192,9 @@ int cmd_serve_run(const std::string &model, const std::string &ppl, int nseq, in
                   bool graphs, const std::string &hot_rank, double reserve_gib, int threads, int kv_bytes, double stall_ms,
                   const std::string &mtp, int64_t hot = -1);  // serve.cpp
 int cmd_rank(int argc, char **argv);
+int cmd_glm53(int argc, char **argv);  // glm53.cpp
+int cmd_deepseek41(int argc, char **argv);  // deepseek41.cpp
+int cmd_muse_logits(int argc, char **argv);  // muse.cpp
 // The DFlash host-reference gate's view of a target (qwen35_dflash.cpp: qwen35's; dflash38.cpp: qwen38's).
 namespace xenithium::arch {
 class DFlash;

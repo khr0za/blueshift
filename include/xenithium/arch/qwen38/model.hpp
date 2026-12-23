@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen38 whole model on two cards: the load, the per-sequence state and one decode
 // step through every layer.
 //
@@ -35,6 +36,7 @@
 
 #include "xenithium/arch/common/head_cands.hpp"
 #include "xenithium/arch/qwen38/arch.hpp"
+#include "xenithium/arch/qwen38/dec_profile.hpp"
 #include "xenithium/arch/qwen38/expert_store.hpp"
 #include "xenithium/arch/qwen38/gdn.hpp"
 #include "xenithium/arch/qwen38/hc.hpp"
@@ -54,6 +56,9 @@
 #include "xenithium/model/checkpoint.hpp"
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/placement.hpp"
+#include "xenithium/arch/common/side_copy.hpp"
+#include "xenithium/kernels/attention/kv_copy.hpp"
+#include "xenithium/model/kv_bytes.hpp"
 #include "xenithium/model/expert_cache.hpp"
 #include "xenithium/model/kv_pages.hpp"
 #include "xenithium/rt/fabric.hpp"
@@ -216,6 +221,7 @@ struct ModelOptions {
     int spin_us = 20000;          // the pool spins this long after a request before it naps
   } moe_cpu;
   // Numerics switches, for KL against the shipped path:
+  int dense_bytes = 1;  // dense trunk and lm_head precision: 1 = per-row int8 (default), 2 = bf16
   std::vector<std::string> bf16_tensors;  // int8 plan matrices whose name contains one of these load as bf16
   // Int8 plan matrices whose name contains one of these load as int4 g128 by RTN from the BF16 checkpoint
   // (DenseSpec::Store::w4r); consumers with a W4 path only (the GDN in_proj_qkv | z and out_proj: gdn_decode / gdn_rows
@@ -223,7 +229,7 @@ struct ModelOptions {
   std::vector<std::string> w4_tensors;
   bool w4_mse = false;  // w4_tensors' scales by the MSE clip search (kernels::quantize_w4_row), not plain RTN
   // GDN projections from the directory's int4 GPTQ tensors (`*.qweight` / `.scales` / `.qzeros`, written by
-  // `xenithium-bake gdn4-calib`) instead of int8 from BF16: bit 1 = in_proj_qkv | z, bit 2 = out_proj (0 = none). A
+  // `blueshift-bake gdn4-calib`) instead of int8 from BF16: bit 1 = in_proj_qkv | z, bit 2 = out_proj (0 = none). A
   // numerics switch, off by default (server --gdn-w4).
   int gdn_w4 = 0;
   bool gdn_pf_a8 = true;  // with gdn_w4: prompt reads run the int4 GDN projections W4A8 (server --prefill-w4 a8)
@@ -264,7 +270,7 @@ struct ModelOptions {
   // proposed (the verify stays exact). 0 = the whole vocabulary.
   int mtp_vocab = 0;
   // The draft vocabulary head's rows as int4 g128 on the W4 GEMM: half the bytes of each draft pass's head. From the
-  // target directory's GPTQ `lm_head.qweight` / `.scales` / `.qzeros` (xenithium-bake head4-calib) when present, else
+  // target directory's GPTQ `lm_head.qweight` / `.scales` / `.qzeros` (blueshift-bake head4-calib) when present, else
   // round-to-nearest from the BF16 lm_head at load (DenseSpec::Store::w4r). Drafts only (the verify stays exact):
   // greedy output unchanged, acceptance may move. Needs mtp_vocab > 0. A probe switch (probe --mtp-head-w4); the server
   // keeps int8 rows.
@@ -305,15 +311,16 @@ struct ModelOptions {
   // Prefill: rows per prefill chunk (a multiple of 4; sizes the chunk buffers, allocated
   // before the placement: ~65 KB per row per card).
   int prefill_chunk = 512;
-  // Prefill attention at the 8-tile tiling (server --qsa-prefill): simd, or xmx (integer XMX: int8-v4 KV at 8 q heads
-  // per kv head; not the same bits as simd). qsa_prefill_rows (--qsa-prefill-rows): rows per attention launch, a
+  // Prefill attention at the 8-tile tiling (server --qsa-prefill): simd, or xmx (integer XMX: int8 or int8-v4 KV,
+  // kernels::qsa_pf_xmx_fits; not the same bits as simd). qsa_prefill_rows (--qsa-prefill-rows): rows per attention launch, a
   // multiple of kernels::kQsaRowsBatch up to the chunk (the same bits at any value); the partials (and xmx's q codes)
   // for that many rows are allocated before the KV pool.
   kernels::QsaPrefillAttn qsa_prefill = kernels::QsaPrefillAttn::simd;
   int qsa_prefill_rows = kernels::kQsaRowsBatch;
   // Prefill MoE numerics: true = W4A8 (x and h quantised to int8 per row and group, s8 x s4 DPAS); false = W4A16 (bf16
   // activations, the numerics the bit-exact gates check). The served model runs W4A16 only: the default is false (W4A8
-  // stays as an A/B switch for the probes and the calibration tool).
+  // stays as an A/B switch for the probes and the calibration tool). With int8 experts (Config::int8_experts) true =
+  // W8A8: s8 x s8 DPAS on the same activation quantiser (kernels/moe/moe_i8.hpp; the server's XEN_W8_EXPERT_ACT=int8).
   bool prefill_moe_a8 = false;
   // W4A16 prefill experts with the int4 widen's offset outside the DPAS operand (MoeShape:w4_bias): fewer instructions
   // in gate_up, not the same bits (a numerics change, opt-in). No effect with prefill_moe_a8.
@@ -334,6 +341,11 @@ struct ModelOptions {
   // and a row's bits must not depend on the call size). A numerics change (KL-gated); false = fp32 partials. Server
   // `--prefill-wire` (qwen38's auto = fp32).
   bool prefill_wire_bf16 = false;
+  // Two cards: the decode step's GDN and QSA sums on the bf16 wire (kernels::PairWire::bf16; the MTP layer's too). The
+  // MoE sums stay fp32 (kernels::MoeWire has no bf16 form), and so does every sum on four cards (the owner sums refuse
+  // bf16). The bf16 sum is a launch of its own: it does not run inside the MLP mixer's (kernels::pair_sum_in_mixer).
+  // A numerics change; false = fp32 partials. Server `--wire`.
+  bool decode_wire_bf16 = false;
   // The int8 dense matrices' prefill calls of >= this many rows on oneDNN (kernels::pf_dense_set_onednn; the engine's
   // bits wherever oneDNN runs them under W8A16). Process-wide, set at load; -1 = leave the process setting (the probes:
   // XEN_PF_DENSE_ONEDNN), 0 = the engine's bodies. When on, its repack slots come out of the hot-expert budget
@@ -383,7 +395,7 @@ struct ModelOptions {
   // The PLE n-gram table from another checkpoint directory (the bake's int8 rows, or a BF16
   // source's table); empty = the model directory.
   std::string ple_dir;
-  // Calibration mode (xenithium-bake): no expert store and no placement. Each card holds one
+  // Calibration mode (blueshift-bake): no expert store and no placement. Each card holds one
   // layer's routed experts (TP half blobs) in a region the caller fills (calib_set_blobs); every
   // layer's table points there, so only calib_layer() on the layer just loaded is meaningful. Needs
   // moe_tp. The checkpoint may be a BF16 source (fused BF16 experts are never read).
@@ -431,7 +443,8 @@ struct ModelOptions {
 
 // Why `opt` (its cards' expert spans among it) cannot run `cfg`'s routed experts; nullopt when it can. FP8 experts (Config::ExpertFormat::fp8)
 // run the W8A16 kernels (kernels/moe/moe_fp8.hpp) only: tensor-parallel blobs with whole 128-column scale blocks per
-// card, no W4A8 or w4_bias form, no rotated basis, no step past 32 rows. The serving backend refuses such options
+// card, no W4A8 or w4_bias form, no rotated basis, no step past 32 rows. int8 experts (ExpertFormat::int8,
+// kernels/moe/moe_i8.hpp) have the same limits, but prefill_moe_a8 selects their W8A8 prompt reads. The serving backend refuses such options
 // before the load (serve.cpp), the model's constructor refuses them for every other caller (probes, the bake).
 std::optional<std::string> experts_option_conflict(const Config &cfg, const ModelOptions &opt);
 
@@ -485,14 +498,18 @@ struct StepProfile {
   double ms[kParts] = {};
   double span = 0;
   static const char *name(int p);
-  // The MoE launches on each card, each launch's own start -> end summed over the layers.
-  enum MoeLaunch { router, route, gate_up, down, combine, kMoeLaunches };
+  // The MoE's parts on each card: a kernels::MoeStamp id each (the launches of kernels::moe_stamp_parts), then the
+  // combine with the cards' sum. A part the model does not run stays 0: the 8-bit experts' shared slot has its own
+  // launches (gate_up_shared, down_shared) only with MoeShape::w8_fused off, and is part of gate_up and down otherwise.
+  static constexpr int kMoeLaunches = kernels::kMoeStampsMax + 1;
+  static constexpr int kMoeCombine = kernels::kMoeStampsMax;
+  // Each launch's own start -> end summed over the layers.
   double moe_launch[kMaxCards][kMoeLaunches] = {};
-  // The combine split per layer: the faster card's combine (its own work + the wire, little
-  // waiting) summed, and the difference to the slower one (waiting for the peer) summed.
+  // The combine split per layer: the fastest card's combine (its own work + the wire, little
+  // waiting) summed, and the difference to the slowest one (waiting for the peers) summed.
   double combine_min = 0, combine_skew = 0;
   std::vector<double> combine_ms[kMaxCards];  // [card][layer]
-  static const char *moe_name(int m);
+  static const char *moe_name(int m);  // a part's name, m < kMoeLaunches
 };
 
 // The tokens one slot holds (ModelOptions::context rounded up to whole 64-token pages).
@@ -557,6 +574,9 @@ class Model {
   Model(const Model &) = delete;
   Model &operator=(const Model &) = delete;
   ~Model();
+  // Waits until every queue of every card is idle: compute, side (the split's copies and the layer-ahead fetch) and
+  // copy. No call may run. The destructor calls it before it frees anything.
+  void drain();
 
   // The MTP layer's per-pass buffers and KV ring on one card (load_mtp allocates them; model_vram counts them).
   [[nodiscard]] static MtpPassBytes mtp_pass_bytes(const Config &cfg, const ModelDims &d);
@@ -696,6 +716,23 @@ class Model {
   int64_t snap_pos(int id) const { return snaps_.at(static_cast<size_t>(id)).pos; }
   void snap_sync();  // every snapshot copy done (probes time them)
   const void *snap_host(int id, int c) const { return snaps_.at(static_cast<size_t>(id)).host[c]; }
+  // The KV store (core::StepModel::store_*): the paged buffers of card c, a snapshot's host bytes, one for bytes from the
+  // store. store_layout: the text of what those bytes depend on beside the settings (the buffers, the YaRN tiers, the V
+  // means' hash).
+  std::vector<kernels::KvPageBuf> kv_page_bufs(int c) const;
+  const model::KvPages &kv_pages() const { return kvp_; }
+  std::string store_layout() const;
+  model::SnapBytes snap_bytes_of(int id);
+  model::SnapBytes snap_new();  // for bytes from the store; snap_set_meta() once they are there
+  static size_t snap_meta_bytes();
+  void snap_set_meta(int id, const std::string &meta);
+  SideCopy &side_copy();
+  void store_close() {  // the end of the server: the store copies nothing any more
+    if (side_copy_) side_copy_->close();
+  }
+  // The KV tokens up to which every expert has a place in VRAM (the lend limit at load); the whole pool when lending is
+  // off or some experts have none at any KV size.
+  int64_t kv_full_speed_tokens() const { return static_cast<int64_t>(lend_full_pages_ > 0 ? lend_full_pages_ : kvp_.pool_pages()) * model::KvPages::kPageTokens; }
   std::vector<size_t> snap_piece_bytes(int c) const;  // probes: the snapshot's pieces in order (GDN S / win0 / win1 per layer, rings)
   bool live_ok(int slot) const;
   // Runs `rows` (1..4) tokens at the current position and waits for both cards. Throws when the
@@ -766,7 +803,27 @@ class Model {
   void prefill_begin(const int32_t *tokens, int n, int32_t next_after = -1);
   bool prefill_advance(int layers);
   bool prefill_pending() const { return pf_run_ != nullptr; }
-  void prefill_abort();
+  void prefill_abort();  // (a call for several slots: every one of them)
+  // One prefill call for several slots (core::StepModel::prefill_begin_many; server --prefill-merge): each segment's
+  // rows continue its own slot. The rows go through the layers together (one launch per mixer, expert stage, projection
+  // and card sum), and what a sequence owns (GDN state, KV, n-gram ring, drafter context) runs per segment. A row's
+  // kernels and inputs are those of its slot's own call. Then prefill_advance as for one slot; the head runs once, on
+  // every segment's last row: prefill_head_row(slot) is the slot's row in tokens() / logits().
+  // One or two cards with expert TP and no MTP layer (else prefill_merge_max() is 1).
+  struct PrefillSeg {
+    int slot = 0;
+    const int32_t *tokens = nullptr;
+    int n = 0;
+  };
+  static constexpr int kPfMergeMax = 16;      // segments a call takes at most
+  static constexpr int kPfMergeSegMax = 511;  // a segment's most rows: a longer call is not dominated by its fixed cost
+  static constexpr int kPfMergeAlign = 4;     // each segment's rows count as whole 4-row slices (the slice records)
+  int prefill_merge_max() const;
+  int prefill_merge_rows() const;  // rows of a call for several slots (0: none here)
+  // Whether the slot's next n tokens may share a call (its state can take a prefill call, text only, 1..kPfMergeSegMax).
+  bool prefill_mergeable(int slot, const int32_t *tokens, int n) const;
+  void prefill_begin(std::span<const PrefillSeg> segs);
+  int prefill_head_row(int slot) const;  // of the last prefill call; throws for a slot that was not in it
   // Drafts after a prefill: pass 1's last row with `first` as its next token (rerun when
   // that differs from the pick it ran with), then passes 2..depth. Waits.
   // seqs: the decoding sequences of the step the request joins (with both drafters it picks the drafter, mtp_drafts).
@@ -857,6 +914,8 @@ class Model {
   // the capacity) for every key recorded so far but the layout keys (call after a warm-up has recorded the first
   // bucket's). Host state unchanged; returns the graphs recorded. The graphs hold VRAM outside the placement budget.
   int record_bucket_graphs(int64_t max_bound = -1);
+  // The DFlash drafter's pass graphs of one shape (draft_prewarm_shapes), recorded without running; returns how many.
+  int record_draft_pass(arch::DraftPassShape p);
   // Records, without running them, the step graphs of these chain layouts ((rows, seg_rows code) pairs: the code as
   // verify_batch makes it) at every QSA bound bucket up to max_bound, from every step start state a recorded graph
   // holds (its parities and the head's HC indices), while the tighter card keeps more than min_free_mib free. For
@@ -899,12 +958,15 @@ class Model {
   StepProfile profile() const;
   // The decode step's module times under graph replay. XEN_DEC_PROFILE set (1): every recorded step graph carries a
   // one-item stamp kernel per module per card (GPU timestamps, calibrated against the host clock), read after each
-  // replayed step and summed (the stamps add ~200 launches per card).
+  // replayed step and summed (the stamps add ~200 launches per card). A selection (DecSelect) stamps less: with
+  // XEN_DEC_PROFILE_LAYER only that layer's modules (~10 launches per card; the other modules stay 0, the span is the
+  // whole step's and the launches are that layer's), with XEN_DEC_PROFILE_ROWS only the steps of that row shape (the
+  // other steps carry no stamp and are not counted).
   struct DecProfile {
     int steps = 0;
     double ms[kMaxCards][StepProfile::kParts] = {};  // [card][part] per step
     double span[kMaxCards] = {};             // first -> last stamp per step
-    double moe[kMaxCards][4] = {};           // [card] MoE: router | route | experts (gate_up, down) | combine + all-reduce
+    double moe[kMaxCards][StepProfile::kMoeLaunches] = {};  // [card][part] MoE (StepProfile::moe_name)
     double qsa[kMaxCards][static_cast<int>(kernels::QsaStage::kCount)] = {};  // [card][stage] QSA (kernels::qsa_stage_name)
     int launches[kMaxCards][StepProfile::kParts] = {};  // [card][part] in the last replayed graph (its nodes; the stamps excluded)
     double ghz = 0;                          // the GPU timestamp clock (card 0, mean over the steps)
@@ -916,6 +978,9 @@ class Model {
     return d;
   }
   void dec_profile_reset() { dp_ = DecProfile{}; }
+  // The log lines of the steps counted since the last reset (the server's: one per 512 replayed steps), then a reset.
+  // For a measurement's end: no step counted prints nothing. The destructor calls it. No device work.
+  void dec_profile_flush();
 
   // The greedy tokens of the last step (both cards agree by construction; card 0's copy).
   std::vector<int32_t> tokens(int rows);
@@ -964,7 +1029,7 @@ class Model {
   void set_learning(bool on);
   void save_ranking();
 
-  // ---- calibration (xenithium-bake) ------------------------------------------------------
+  // ---- calibration (blueshift-bake) ------------------------------------------------------
   // The multi-stream state between two layers of a prefill chunk of m rows (card 0's copy; both cards
   // hold the same): the residual with layer l's MoE output still pending, the MLP mixer's injection
   // logits for it, and the MoE output. The next layer's first mixer combines them.
@@ -992,12 +1057,12 @@ class Model {
   // before it from `in` (layer 0: the embedding; in must be null), the state after it into `out`
   // (null = not read back), the MoE's inputs into `cap` (null = not captured), and `hook` (null = the
   // engine's MoE output stands). Bit for bit what the same layer computes inside prefill() of the same
-  // tokens when `in` holds that prefill's state (gate: xenithium-bake selftest). Waits.
+  // tokens when `in` holds that prefill's state (gate: blueshift-bake selftest). Waits.
   void calib_layer(const int32_t *tokens, int m, int layer, const CalibState *in, CalibState *out, CalibCapture *cap,
                    const CalibMoeHook *hook = nullptr);
   // One sample (a fresh sequence on slot 0, m <= prefill_chunk tokens) through every layer as a prefill call runs them
   // (any mode; normal mode = the served experts), the state after the last layer into `out` (calib_layer's `out` of
-  // layer layers - 1). For the drafter's calibration on the served target (xenithium-bake mtp-tune --served).
+  // layer layers - 1). For the drafter's calibration on the served target (blueshift-bake mtp-tune --served).
   void calib_final_state(const int32_t *tokens, int m, CalibState &out);
   // Calibration mode: one layer's per-card TP blob region (moe_tp_layout stride, [experts] blobs).
   size_t calib_blob_stride() const { return calib_stride_; }
@@ -1009,7 +1074,7 @@ class Model {
   // call runs) up to its MoE, with `out` / `cap` / `hook` as calib_layer's (the state after the
   // drafter's MoE: its residual after the MLP mixer, the injection logits, the MoE output). Bit for
   // bit the drafter rows of prefill(tokens, m, {}, next[m - 1]) when `in` holds that prefill's state
-  // (gate: xenithium-bake selftest-calib --mtp). Writes the drafter KV of slot 0. Waits.
+  // (gate: blueshift-bake selftest-calib --mtp). Writes the drafter KV of slot 0. Waits.
   void calib_mtp(const int32_t *tokens, int m, const CalibState &in, const int32_t *next, CalibState *out, CalibCapture *cap,
                  const CalibMoeHook *hook = nullptr, std::vector<uint16_t> *head_in = nullptr);
   // head_in: also the drafter's final mixer over the m rows, bf16 [m][hidden] (card 0): the
@@ -1061,7 +1126,14 @@ class Model {
   void dec_final_mix(int rows);                    // the final mixer; every card ends with every row
   struct PfRun;  // a prefill call between its parts (prefill.cpp)
   void pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after);
+  void pf_start(std::span<const PrefillSeg> segs, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after);
   void pf_layers(int count);  // the next `count` layers of the pending call
+  // A call for several slots (PfRun::segs): its GDN / QSA layer on every segment, its head and commit
+  sycl::event pf_gdn_segs(int c, int layer, const kernels::PairRowsWire &pw);  // card c; returns the peer copy it sent
+  void pf_qsa_segs(int layer, bool split);                                     // every card
+  void pf_finish_segs();
+  void pf_drafter_context();                     // the pending call's rows into the DFlash drafter's context
+  std::vector<int64_t> pf_ple_ids(bool commit);  // its n-gram table row ids; commit: the slots' contexts advance past it
   // Prompt-call graphs (prefill.cpp): the next `count` layers from a recorded graph when the call has one (recorded
   // here on the call's kPfGraphRecordAt-th run), else pf_layers. A recorded graph serves every call with the same key:
   // everything the layers' launches take from the host.
@@ -1211,6 +1283,8 @@ class Model {
   std::unique_ptr<Head> head_;
   GdnCapture gdn_cap_;  // (set_gdn_capture)
   bool v_calibrating_ = false;  // calibrate_v_means: the prompt calls sum the QSA layers' V rows (v_calib_sum)
+  std::unique_ptr<SideCopy> side_copy_;  // the KV store's (first use)
+  std::string v_mean_id_;  // set_v_means: the means' SHA-256
   bool v_means_set_ = false;    // calibrate_v_means ran: the QSA layers' weights point at their means
   // calibrate_v_means: card c's sum buffer of QSA layer `layer` while it runs, else null (QsaRowsScratch::v_sum)
   float *v_calib_sum(int c, int layer) const;
@@ -1246,6 +1320,7 @@ class Model {
   uint16_t *pf_ple_ = nullptr;      // a prefill chunk's PLE rows, bf16 [prefill_chunk][E] (pinned)
   std::vector<int32_t> pf_words_;   // host source of the chunk's slice records (rows.hpp)
   std::unique_ptr<PfRun> pf_run_;   // the pending prefill call
+  std::vector<std::pair<int, int>> pf_heads_;  // the last finished prefill call's (slot, head row)
   int64_t cap_ = 0;
   double yarn_factor_ = 1.0;
   std::vector<int64_t> tier_limit_, tier_base_;  // per tier its positions and first row in the rope table
@@ -1276,6 +1351,7 @@ class Model {
   std::vector<const uint8_t *> tab_host_[kMaxCards];
   std::vector<uint8_t> cold_host_[kMaxCards], cold_orig_[kMaxCards];
   int lend_n_ = 0, lend_keep_pages_ = 0, lend_refill_run_ = 0;
+  int lend_full_pages_ = 0;  // the limit with every cold expert lent (0: no lending, or they do not all fit)
   uint64_t lend_ev_seen_ = 0;  // evictions already logged
   LendStats lend_st_;
   // The live expert exchange (model.cpp, exchange_*). A round's exchanges go through three step boundaries: 1 the cold
@@ -1380,6 +1456,12 @@ class Model {
       return {P + delta, P + delta, P + delta};
     }
     void keep(int64_t P, const Thw &v) { thw[static_cast<size_t>(P % kernels::kQsaCompress)] = v; }
+    // m text rows from position P0 on (a prompt call for several slots)
+    void keep_text(int64_t P0, int m) {
+      const MropeState was = *this;
+      end = P0 + m;
+      for (int64_t P = std::max<int64_t>(0, end - kernels::kQsaCompress); P < end; ++P) keep(P, P < P0 ? was.before(P) : Thw{P + delta, P + delta, P + delta});
+    }
   };
   // The snapshot store (host buffers allocated on first use and kept), a device staging buffer per card, the fork's
   // page pairs per card.
@@ -1391,14 +1473,19 @@ class Model {
     kernels::PleContext ple;
     bool used = false;
     void *host[kMaxCards] = {};
+    std::array<sycl::event, 2> host_ev[kMaxCards];           // the last copy into host (save) and out of it (restore)
+    std::shared_ptr<char> lease = std::make_shared<char>();  // the KV store's copies hold it while they use host
+    bool idle() const { return !used && lease.use_count() == 1; }
   };
+  int snap_slot();  // an unused id with its host buffers (-1: every snapshot in use)
   std::vector<SnapRec> snaps_;
   int snap_cap_ = 0;
   void *snap_stage_[kMaxCards] = {};
   int32_t *fork_pages_[kMaxCards] = {};
   std::vector<std::pair<void *, size_t>> snap_pieces(int c, int slot) const;  // the slot's state buffers on card c
   void snap_copy(int slot, SnapRec &r, bool save);
-  int pf_run_slot() const;  // prefill.cpp: the pending split call's slot, -1 = none
+  int pf_run_slot() const;  // prefill.cpp: the pending split call's (first) slot, -1 = none
+  bool pf_run_has(int slot) const;  // the pending split call carries this slot's rows
   // One sequence slot's host state.
   struct Seq {
     int64_t pos = 0;
@@ -1493,12 +1580,15 @@ class Model {
   std::optional<sycl::queue> pf_clock_q_[kMaxCards];
   // XEN_DEC_PROFILE: decode stamp words per card, the marks of the step being recorded (part, word), totals
   static constexpr int kDecStampWords = 1024;
-  // Marks below 0 (dec_marks_; -1 = the step's start) stamp inside a module: the MoE layer's router | route | experts
-  // (kMarkMoe - j, j < kMoeStamped) and the QSA layer's stages before o_proj (kMarkQsa - stage, stage < kQsaStamped).
-  static constexpr int kMoeStamped = 3;
-  static constexpr int kMarkMoe = -2, kMarkMoeLast = kMarkMoe - (kMoeStamped - 1);
-  static constexpr int kMarkQsa = kMarkMoeLast - 1, kMarkQsaLast = kMarkQsa - (kernels::kQsaStamped - 1);
+  // The marks (dec_marks_; dec_profile.hpp): kMarkMoe - the kernels::MoeStamp id, kMarkQsa - the stage.
+  static constexpr DecMarks kDecMarks{kernels::kMoeStampsMax, kernels::kQsaStamped};
+  static constexpr int kMarkMoe = kDecMarks.moe(), kMarkQsa = kDecMarks.qsa();
   bool dsprof_ = false;
+  DecSelect dsel_;  // XEN_DEC_PROFILE_LAYER, XEN_DEC_PROFILE_ROWS
+  // submit_step's place for the selection: whether the step carries stamps (its rows), and the layer whose modules
+  // come next (-1 = outside the layers).
+  bool dec_step_ = false;
+  int dec_layer_ = -1;
   uint64_t *dec_stamps_[kMaxCards] = {};
   std::vector<std::pair<int, int>> dec_marks_[kMaxCards];
   std::vector<int64_t> dec_nodes_[kMaxCards];  // the recording graph's node count at each mark (-1: not counted)
@@ -1516,7 +1606,9 @@ class Model {
   };
   DecPending dec_pend_;
   void dec_stamp(int c, int part);
+  void dec_layer(int l);
   [[nodiscard]] uint64_t *dec_inner_stamps(int c, int mark0, int n);
+  [[nodiscard]] uint64_t *dec_moe_stamps(int c);
   void dec_read(const std::vector<std::pair<int, int>> (&marks)[kMaxCards], const sycl::event (&cal)[kMaxCards][2]);
   void dec_finish();  // the pending step's stamps into dp_ (the step has ended)
   bool profiling_ = false;
@@ -1566,6 +1658,10 @@ class Model {
   double graphs_ms_ = 0;
   int32_t seg_words_[kernels::kMaxSegs * kernels::kSegRec] = {};  // this step's segment records (host build)
   float *lg_host_ = nullptr;    // pinned [cards][Head:kRows][vocab / cards], the host copy of a step's logits
+  // logprob_stats, pinned, on first use: the rows' targets the cards' gather reads [buf_rows], and each card's record
+  // of their logits [cards][buf_rows]
+  int32_t *lp_tgt_ = nullptr;
+  float *lp_xt_host_ = nullptr;
   int32_t *seg_pin_ = nullptr;  // their pinned copy, the source of the step's first command
   std::vector<kernels::MoeEvents> moe_ev_[kMaxCards];  // [card][layer], last step (when profiling)
   struct Mark {

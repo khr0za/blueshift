@@ -1,6 +1,7 @@
+// Changed by khr0za.
 // Xenithium · the DFlash 2 block drafter on the cards: an alternative to a target's MTP layer (ModelOptions::dflash_dir;
 // server XEN_DRAFTER_MODEL), `DFlash2DraftModel` checkpoints (for Qwen3.8-27B, arch qwen35, and Qwen3.8 Flash-Next,
-// arch qwen38; bf16, or GPTQ int4 Linears: dflash_dense_plan). Shared by the archs: the target hands over its sizes,
+// arch qwen38; bf16, GPTQ int4 or ModelOpt NVFP4 Linears: dflash_dense_plan). Shared by the archs: the target hands over its sizes,
 // embedding tables and lm_head rows (DFlashTarget) and captures its own features (capture() copies a single-stream
 // residual's columns; an arch with several residual streams fills step_features / prefill_features with its own kernel).
 //
@@ -42,6 +43,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/dflash_plan.hpp"
+#include "xenithium/arch/common/draft_graphs.hpp"
 #include "xenithium/arch/common/lm_mat.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/drafter/dflash.hpp"
@@ -151,6 +153,13 @@ struct DFlashOptions {
   // (ModelOptions::seg_rows 16).
   int wide = 0;
   int tree_wide = 15;
+  // > 0 = the most pass graphs kept on cards of kLargeCardGiB and more, with XEN_DRAFT_GRAPHS and XEN_STEP_GRAPHS unset
+  // (draft_graph_cap); 0 = kDraftGraphs on every card.
+  int graphs_large = 0;
+  // The target's output_multiplier and final_logit_softcapping: the selector, the trees and the confidences read
+  // cap x tanh(logit x mult / cap) of the shared lm_head's logits (0 = no cap). The constructor compares both with the
+  // target's config.json and throws on a difference: without them the drafts are wrong and nothing else reports it.
+  float logit_mult = 1.f, logit_cap = 0.f;
 };
 
 // --drafter-tree-noise's value (auto | on | off, checked by the server's options) as DFlashOptions::TreeNoise
@@ -212,10 +221,14 @@ class DFlash {
   // ctx_rows (0..8 per segment, from step_features: row i x ctx_rows + r = segment i's context row r) go to the context;
   // then (block_rows >= 2) a block per segment and its block_rows - 1 drafts, per segment (block_rows 0: context only).
   // ctx_row0: the first segment's first context row in step_features (a step's segments drafted over several passes).
-  // segs x block_rows <= kRows. Waits; draft_ms() = its wall time. step_seqs: the sequences of the step the pass drafts
+  // segs x block_rows <= kRows. Waits for the pass's own launches (the queues' other work is not waited for);
+  // draft_ms() = its wall time. step_seqs: the sequences of the step the pass drafts
   // for (trees up to DFlashOptions::tree_seqs); kChainsOnly: the step verifies no trees, the pass drafts chains.
   static constexpr int kChainsOnly = std::numeric_limits<int>::max();
   std::vector<std::vector<int32_t>> pass(const std::vector<Seg> &segs, int ctx_rows, int block_rows, int ctx_row0 = 0, int step_seqs = 1);
+  // Records the graphs that passes of this shape replay (either start parity), without running them; returns how many.
+  // 0: held already, a shape no pass takes, DFlashOptions::profile, or the cap is reached (nothing is evicted for it).
+  int record_pass(const DraftPassShape &p);
   // After a tree pass (DFlashOptions::tree), the verify rows' parent rows of segment seg: [0] = -1 (the anchor's row),
   // [r] = draft r's parent row (drafts in pass() order are rows 1..); empty after a chain pass. A prefix of the drafts
   // is a tree.
@@ -364,6 +377,8 @@ class DFlash {
   std::vector<size_t> bytes_;
   bf16 *codebook_ = nullptr;  // DSpine: the bridge's codebook bf16 [vocab][code], pinned host (anchor rows)
   void load_dspine(const std::string &dir, const std::string &target_dir);
+  // The NVFP4 matrices on every card in the dense precision (DFlashOptions::dense_bytes), by their lookup names
+  std::vector<std::map<std::string, load::DeviceTensor>> load_nvfp4(const model::Checkpoint &ck, const std::vector<DFlashNvfp4> &mats);
   int rows_ = kRows;  // DFlashOptions::rows
   bool wire_bf16_ = false;  // set_wire_bf16
   int32_t *host_ = nullptr;  // pinned: block ids [kRows], records [kMaxSegs][kSegRec], anchors [kMaxSegs], drafts [kMaxSegs][kRows]
@@ -379,8 +394,14 @@ class DFlash {
     int end_par = 0;
     uint64_t used = 0;  // the last replay (graph_tick_): the least recently used is evicted at the cap
   };
-  // at most XEN_DRAFT_GRAPHS (default 96) entries; each holds ~10 MiB of device memory per card
+  // at most graph_cap() entries (XEN_DRAFT_GRAPHS, draft_graphs.hpp); each holds ~10 MiB of device memory per card
   std::map<GraphKey, Graph> graphs_;
+  size_t graph_cap() const;
+  Graph record(const GraphKey &key);
+  int tree_nodes(int ns, int block_rows, int step_seqs) const;  // the tree a pass drafts (0 = the chain)
+  // The last pass's graph runs, per card: every launch that reads or writes the pinned words is in one of them. Empty
+  // with DFlashOptions::profile, whose passes end with the queues drained.
+  std::vector<sycl::event> pass_ev_;
   uint64_t graph_tick_ = 0;
   int graphs_n_ = 0, graphs_evicted_ = 0;
   double graphs_ms_ = 0;
@@ -393,8 +414,9 @@ class DFlash {
 // The drafter's tensors with their placement (see above). dense_bytes 1 = int8 per row, 2 = bf16, 4 = int4 by RTN (q, o,
 // gate | up, down; the rest int8). A GPTQ `.qweight` Linear is packed as w4 (when the path would RTN) or dequantised
 // to the dense precision (fc and the other dense-only mats); the store is keyed as the canonical `.weight` name.
-inline std::vector<model::DenseSpec> dflash_dense_plan(const model::Checkpoint &ck, const DFlashConfig &cfg, int dense_bytes) {
-  return dflash_dense_plan(ck, cfg.layers, dense_bytes, cfg.kind == DFlashConfig::Kind::dspine);
+inline std::vector<model::DenseSpec> dflash_dense_plan(const model::Checkpoint &ck, const DFlashConfig &cfg, int dense_bytes,
+                                                       std::vector<DFlashNvfp4> *nvfp4 = nullptr) {
+  return dflash_dense_plan(ck, cfg.layers, dense_bytes, cfg.kind == DFlashConfig::Kind::dspine, nvfp4);
 }
 
 }  // namespace xenithium::arch

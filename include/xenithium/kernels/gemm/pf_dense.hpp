@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · prefill GEMM on XMX: many rows (a prompt chunk) against the decode kernels' packed
 // dense weights, so a chunk reads every weight once instead of once per 4 rows.
 // C (m x n) = A (m x k, bf16 row-major, row stride lda). W^T, W the checkpoint's [n][k]
@@ -14,6 +15,7 @@
 // so prefill and decode outputs differ by fp32 summation order only.
 #pragma once
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 
@@ -29,6 +31,11 @@ struct PfOut {
   float *f32 = nullptr;  // m x ld
   sycl::ext::oneapi::bfloat16 *b16 = nullptr;  // m x ld
   int ld = 0;  // 0 = n
+  // [m] or null. Set: the call adds to f32 in place of storing, f32[r][c] = fma(C[r][c], gate[r], f32[r][c]): one launch and
+  // no scratch output for a gated residual (the shared expert). The bits of a pf_dense call into a scratch s and a kernel
+  // f32 = s * gate + f32 that the compiler contracts to one mad. pf_dense / pf_dense_tiles on W8A8 with group scales and
+  // fp32 output only; every other call throws.
+  const float *gate = nullptr;
 };
 
 // W8A8. The activations quantised to int8 per (row, 128-k group; a k % 128 tail is its own
@@ -40,12 +47,22 @@ struct PfOut {
 // int8 weights with k % 32 == 0 take it; bf16 weights ignore it (the bf16 path).
 
 // The quantiser a W8A8 GEMM runs on its m rows of a (row stride lda, k columns) into a8.q / a8.s (a8.row: one scale per
-// row, else per 128-k group): the same bits, so a GEMM given a8 with PfA8::ready takes them as its own.
+// row, else per 128-k group with scale stride pf_a8_ld(m)): the same bits, so a GEMM given a8 with PfA8::ready takes them
+// as its own for both per-row and per-128-k-group modes. Full 128-k group calls run the double-buffered 4-tile / 2-tile
+// pipelined XMX DPAS SLM body bit-identical to the 2-tile / 1-tile / direct bodies.
 sycl::event pf_a8_quantize(sycl::queue &q, int m, const sycl::ext::oneapi::bfloat16 *a, int lda, int k, const PfA8 &a8);
 
 // C = A W^T. A: m rows of stride lda (multiple of 8 elements; 64-byte aligned base).
 sycl::event pf_dense(sycl::queue &q, int m, const DenseWeights &w, const sycl::ext::oneapi::bfloat16 *a, int lda,
                      const PfOut &out, const PfA8 *a8 = nullptr);
+
+// kPfSlices GEMMs of one shape in one launch, with the bits of kPfSlices pf_dense calls. Slice s takes rows [s m, (s + 1) m)
+// of a through ws[s] and writes the same rows of out (fp32 only). One quantiser launch covers all rows, so a8 holds
+// kPfSlices x m rows. One launch needs int8 weights with k % 128 == 0, group scales, and m > 32 with m % 16 == 0. Any
+// other call runs as kPfSlices pf_dense calls.
+inline constexpr int kPfSlices = 4;
+sycl::event pf_dense_slices(sycl::queue &q, int m, const std::array<DenseWeights, kPfSlices> &ws,
+                            const sycl::ext::oneapi::bfloat16 *a, int lda, const PfOut &out, const PfA8 &a8);
 
 // A W8A16 call of an int8 matrix with >= min_m rows runs on oneDNN (onednn_pf.hpp onednn_i8_pf; pf_dense, the
 // pair's matrices each on their own, pf_dense_splitk; not pf_dense_tiles) only where oneDNN gives the engine's bits: the

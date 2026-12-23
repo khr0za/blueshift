@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · Gated DeltaNet decode block.
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "linear_attention/gdn_core.hpp"
@@ -97,7 +98,8 @@ GdnEvents gdn_decode(sycl::queue &q, const GdnShape &s, int rows, const bf16 *x,
   e.out = w.out4.w ? w4a16_gemm_rows(q, rows, sc.core, w.out4.w, w.out4.scales, sc.partial, w.out4.n, w.out4.k, out_ks)
                    : dense_gemm(q, rows, sc.core, w.out, sc.partial, out_ks > 0 ? out_ks : kOutKSplit);
   if (w.lora && w.lora->out.present()) e.out = lora_apply(q, rows, sc.core, w.lora->out, sc.partial, s.hidden, *w.lora->scratch);  // before the sum
-  e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
+  if (sc.pending) *sc.pending = PairSum{rows, s.hidden, sc.partial, wire, wire_parity, out};
+  else e.reduce = pair_reduce(q, rows, s.hidden, sc.partial, wire, wire_parity, out);
   return e;
 }
 

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · MoE block over many rows (prefill): the same semantics and rounding points
 // as moe_decode (moe.hpp), for m rows of a chunk, expert TP layout (MoeShape:tp) on 1 or 2 cards.
 // 1 router pf_dense over [router | shared gate] (bf16) -> logits fp32 [m][router.n]
@@ -27,11 +28,13 @@
 // differ by fp32 summation order.
 #pragma once
 
+#include <functional>
 #include <span>
 #include <cstddef>
 #include <cstdint>
 #include <sycl/sycl.hpp>
 
+#include "xenithium/kernels/comm/wait_bound.hpp"
 #include "xenithium/kernels/moe/moe.hpp"
 
 namespace xenithium::kernels {
@@ -45,6 +48,11 @@ inline constexpr int kMoeSegRows = 16;  // list rows per segment (DPAS M = 2 x 8
 inline constexpr int kMoeBlkRows = 32;
 // W4A8: x columns per int8 scale (MoeRowsScratch:xs holds hidden / kMoeXGroup scales per row).
 inline constexpr int kMoeXGroup = 128;
+
+// Prefill profiling: the parts of one MoE call. The caller's mark runs on the submitting thread after the last launch of a
+// part. `other` is the caller's own work between the parts (cold ring copies and waits, profiler copies).
+enum class MoeRowsStage : int { route, group_prequant, gate_up, down, combine, shared, other, count };
+using MoeRowsMark = std::function<void(MoeRowsStage)>;
 
 struct MoeRowsScratch {
   float *logits = nullptr;  // [rows_max][router.n]
@@ -63,7 +71,7 @@ struct MoeRowsScratch {
   // Null = the segment kernels.
   int32_t *blk = nullptr;  // [moe_rows_max_blks][4]: expert, first list position, rows, -
   int32_t *blk_n = nullptr;  // [16]: [0] = blocks
-  moe_bf16 *h = nullptr;  // [rows_max * topk][inter_local]
+  moe_bf16 *h = nullptr;  // moe_rows_sizes().h elements. Routed IQ DPAS packs each live K32 into 36 bytes.
   moe_bf16 *y = nullptr;  // [rows_max * topk][hidden]: each expert's down output rounded to bf16.
                              // Under tp it is this card's partial of y_e (MoeShape:down_bf16 in moe_decode rounds
                              // the same value).
@@ -79,6 +87,13 @@ struct MoeRowsScratch {
   PfA8 da8;  // set = the shared expert's gate|up and down GEMMs run W8A8 (its own
                              // quantisation of the plain x: xq is the routed experts' input, rotated under rot)
   float *part = nullptr;  // [rows_max][hidden]: the card's expert sum, split mode only
+  // moe_rows_picks' expert passes (optional; all three set): one sorted list of the call's picks (here rows_max = the
+  // call's most rows m, not pass_rows), then passes of pass_rows x topk list positions (h / y / blk as for pass_rows rows),
+  // so each expert's weights are decoded about once per call (twice when it crosses a pass end). Null: row passes.
+  // IQ DPAS can instead use row passes if the full input cannot fit in idle scratch.
+  int32_t *pk_slot = nullptr;  // [rows_max][topk]
+  int32_t *pk_row = nullptr;  // [rows_max * topk]
+  int32_t *pk_eo = nullptr;  // [2 * experts]: each expert's first list position and count
   // A cold expert is read over PCIe once per 16-row segment. With stage_cap > 0
   // and MoeWeights:cold, every cold expert with >= stage_min_segs segments (most segments first, at
   // most stage_cap) is copied into `stage` once per call and gate_up / down read it there (the same
@@ -89,10 +104,27 @@ struct MoeRowsScratch {
   int32_t *stage_list = nullptr;
   int stage_cap = 0, stage_min_segs = 2, stage_min_rows = 64;
   size_t stage_stride = 0;
+  // Internal IQ DPAS view, set on a dispatch-local copy. Non-null selects tightly
+  // packed live h rows. The x records expire before down reuses the storage.
+  const uint32_t *iq_x32 = nullptr;
+  // Row passes only. A single listed pick owns its token's output. All other
+  // picks retain the ordered BF16 partials in y. The map reuses idle pk_row.
+  float *iq_direct_y = nullptr;
+  int32_t *iq_single = nullptr;  // list position -> flattened pick index, or -1
+  bool iq_accumulate = false;
+  bool iq_bins = false;  // regular list only. blk_n contains total, end of NT=1, end of NT=2
+  const MoeRowsMark *mark = nullptr;  // null = profiling is off: no mark and no extra launch
+  void mark_stage(MoeRowsStage stage) const {
+    if (mark) (*mark)(stage);
+  }
 };
+// Group picks in expert order. rows maps list position to token. slots maps (token, rank) to list position.
+sycl::event moe_group_blocks(sycl::queue &q, int T, int experts, int topk, const int32_t *ids, int block_rows,
+                             int32_t *rows, int32_t *slots, int32_t *blocks, int32_t *count);
 int moe_rows_max_segs(const MoeShape &s, int rows_max);
 int moe_rows_max_blks(const MoeShape &s, int rows_max);  // MoeRowsScratch:blk entries
-// Element counts of the scratch buffers for rows_max rows.
+// Element counts of the scratch buffers for rows_max rows. Size and use IQ
+// scratch with the same XEN_IQ_ROWS mode. DP4A needs full BF16 rows.
 struct MoeRowsSizes {
   size_t logits, ids, sg, row, seg, h, y, sgu, sh, sy, xq, xs, hq, hs, xr, blk;
 };
@@ -110,7 +142,7 @@ struct MoeRowsWire {
   uint32_t *peer_inbox = nullptr;
   uint32_t *error = nullptr;
   int rows_max = 0;
-  uint64_t wait_cycles = rt::wait_bound_cycles(4000);  // >= 4 s (a chunk's launches are long)
+  uint64_t wait_cycles = prompt_wait_ticks();  // a chunk's launches are long
   bool split = false;  // no exchange here; combine leaves the card's fp32 sum in MoeRowsScratch:part
   // Split only: the peer's rows of part are combined first and sent (pair_split_send) while
   // the shared expert and the own rows run; the caller then calls pair_split_finish.
@@ -149,6 +181,31 @@ MoeEvents moe_rows(sycl::queue &q, const MoeShape &s, int m, const moe_bf16 *x, 
 // MoeRowsWire:routed. Every step is per row, so a row gets the bits the whole call's steps give it. Returns the last
 // launch's event in `route` (the router's in `router`, topk's in `topk`).
 MoeEvents moe_rows_route(sycl::queue &q, const MoeShape &s, int lo, int hi, const moe_bf16 *x, const MoeWeights &w, const MoeRowsScratch &sc, bool a8);
+// The routed experts of m rows from given picks (a prompt group: no router, no shared expert, no exchange). ids / topw:
+// device [m][topk] (topw: the final weights, as MoeRoute:topw). w.blobs: the per-expert pointer table, device [experts]
+// (a store blob, a ring blob, or nullptr: this call skips those picks); w.iq / the int4 layout as for moe_rows; w.cold is
+// not read. y: fp32 [m][hidden], this card's partial (its TP part of inter): per row, the picks of non-null entries in
+// ascending expert id, each added in turn to one running value that starts at 0 (accumulate false) or at y (true). So
+// a fixed order of calls (for example the hot table, then one call per ring piece) gives the same bits each run, with
+// row passes or expert passes. Each pick must be in the table
+// of exactly one call per layer (not checked). Rows in passes of pass_rows: sc is moe_rows' scratch for pass_rows rows
+// (ids, topw, sg, logits, sgu, sh, sy, part are not used; blk / blk_n set: the block kernels). Each pass reads the
+// table's weights again. No a8, no rot. Events: router = the first launch, combine = the last. iq: 64-row blocks when a
+// pass's list has >= 64 picks per expert on average.
+// shared_gate (device fp32 [m], as MoeRoute:shared_gate; nullptr = none): the call also adds the shared expert
+// (w.shared_gu / shared_down, sc.sgu / sh / sy; W8A8 when sc.da8) x shared_gate[r] to this card's rows
+// [m c / cards, m (c + 1) / cards) (pair_split_owner_rows), after the experts' sum and before y. So the cards' y sum has
+// it once per row and each card runs it on 1/cards of the rows. Give it to one call per layer only.
+// MoeShape::shared_split (the card holds 1/cards of the shared columns): the card adds its columns' term to every row,
+// so the cards' y sum again has the whole expert once per row (fp32 sums in another order than without the split).
+MoeEvents moe_rows_picks(sycl::queue &q, const MoeShape &s, int m, int pass_rows, const moe_bf16 *x, const int32_t *ids, const float *topw,
+                         const MoeWeights &w, const MoeRowsScratch &sc, float *y, bool accumulate, const float *shared_gate = nullptr);
+// Copies rows [0, rows) of a route record's ids / topw / shared_gate (moe_decode's or moe_route_group's route launch) to
+// device [rows][topk] arrays and [rows] (shared_gate nullptr: not copied), for moe_rows_picks.
+sycl::event moe_route_picks(sycl::queue &q, const MoeShape &s, const MoeRoute *rt, int rows, int32_t *ids, float *topw, float *shared_gate = nullptr);
+
+// Internal to moe_rows: quantize x once per K32 group for the IQ DPAS gate/up lists.
+void moe_iq_rows_prequant(sycl::queue &q, int rows, int hidden, const moe_bf16 *x, IqType gu, uint32_t *out);
 
 // Internal to moe_rows: the W4A16 gate_up launch -> sc.h, in moe_rows_gu.cpp. It spills at 128 GRF, so it is built in
 // the 256-GRF library (CMake xenithium_kernels_xl). The other moe_rows kernels do not spill and stay at 128.

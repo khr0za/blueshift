@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · serving backend for Mistral 5 NemoChonk-Nano-95B-A7B-Preview (TP=2 on 2x Arc Pro B70).
 #include "xenithium/arch/nemochonk/serve.hpp"
 
@@ -44,6 +45,7 @@ class NemoChonkBackend final : public serve::Backend {
   core::StepModel &step_model() override { return adapter_; }
   int64_t vocab() const override { return model_.config().vocab; }
   double prefill_part_ms() const override { return 0; }
+  void drain() override { model_.drain(); }
 
   void start(core::BatchEngine &engine, const text::Tokenizer &tok, bool warmup) override {
     if (!warmup) return;
@@ -71,6 +73,7 @@ class NemoChonkBackend final : public serve::Backend {
     if (o.draft_head == "int4") mo.draft_head = DraftHead::int4;
     if (o.draft_head == "int8") mo.draft_head = DraftHead::int8;
     mo.kv_int8 = (o.kv != "bf16");
+    mo.kv_pool_tokens = o.kv_pool_tokens;
     mo.wire_bf16 = (o.wire != "fp32");
     mo.graphs = o.graphs;
     mo.mtp = (o.drafter != 0);

@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the helpers every serving backend shares (serve/backend.hpp).
 #include "xenithium/serve/backend.hpp"
 
@@ -18,12 +19,6 @@
 #include "xenithium/util/video.hpp"
 
 namespace xenithium::serve {
-
-OptionError::OptionError(const settings::Rule &rule, const std::string &message)
-    : std::runtime_error(message),
-      finding_{.rule = std::string(rule.id), .keys = {rule.keys.begin(), rule.keys.end()}, .message = message, .stage = rule.stage} {}
-
-OptionError::OptionError(settings::Finding finding, const std::string &message) : std::runtime_error(message), finding_(std::move(finding)) {}
 
 std::vector<std::vector<core::WarmRequest>> warm_plan(const text::Tokenizer &tok, int chunk, int64_t cap, bool prompt_lps, int slots) {
   const auto para = tok.encode(
@@ -130,11 +125,31 @@ double vram_free_gib(const l0::Loader &loader, const Fabric &fab) {
   return lo < 1e30 ? lo / 1073741824.0 : -1.0;
 }
 
-std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::string_view arch, bool tp1_ok, bool tp4_ok) {
+std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::string_view arch, bool tp1_ok, bool tp4_ok, bool tp8_ok) {
   char b[160];
-  if (tp == 4) {  // devices 0-3
+  // TP2: cards card, card + 1. With exactly two devices visible (ZE_AFFINITY_MASK) they are the pair, whatever `card` says.
+  auto pair_from = [&]() -> std::vector<size_t> {
+    const size_t first = loader.size() == 2 ? 0 : static_cast<size_t>(card);
+    if (first + 1 >= loader.size()) {
+      std::snprintf(b, sizeof b, "--card %d with --tp 2: needs devices %d and %d, %zu visible", card, card, card + 1, loader.size());
+      throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
+    }
+    return {first, first + 1};
+  };
+  if (tp == 8) {  // glm53, deepseek4, deepseek41 at TP8 (devices 0-7)
+    if (!tp8_ok) {
+      std::snprintf(b, sizeof b, "--tp 8: %.*s does not support TP8 (TP8: glm53, deepseek4 and deepseek41)", static_cast<int>(arch.size()), arch.data());
+      throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
+    }
+    if (loader.size() < 8) {
+      std::snprintf(b, sizeof b, "--tp 8: needs eight devices, %zu visible", loader.size());
+      throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
+    }
+    return {0, 1, 2, 3, 4, 5, 6, 7};
+  }
+  if (tp == 4) {  // qwen38, glm53, deepseek4, deepseek41, nemochonk at TP4 (devices 0-3)
     if (!tp4_ok) {
-      std::snprintf(b, sizeof b, "--tp 4: %.*s runs on %s (TP4: qwen38 and nemochonk)", static_cast<int>(arch.size()), arch.data(),
+      std::snprintf(b, sizeof b, "--tp 4: %.*s runs on %s (TP4: qwen38, glm53, deepseek4, deepseek41 and nemochonk)", static_cast<int>(arch.size()), arch.data(),
                     tp1_ok ? "one or two cards" : "two cards only");
       throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
     }
@@ -154,7 +169,7 @@ std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::s
       std::snprintf(b, sizeof b, "%.*s: needs two devices (TP2), %zu visible", static_cast<int>(arch.size()), arch.data(), loader.size());
       throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
     }
-    return {0, 1};
+    return pair_from();
   }
   if (tp == 1 && static_cast<size_t>(card) >= loader.size()) {
     std::snprintf(b, sizeof b, "--card %d: only %zu device(s)", card, loader.size());
@@ -164,7 +179,7 @@ std::vector<size_t> cards_for(const l0::Loader &loader, int tp, int card, std::s
     std::snprintf(b, sizeof b, "--tp 2: needs two devices, %zu visible (one card: --tp 1)", loader.size());
     throw OptionError(settings::engine_rule(settings::EngineRule::cards), b);
   }
-  return tp == 1 ? std::vector<size_t>{static_cast<size_t>(card)} : std::vector<size_t>{0, 1};
+  return tp == 1 ? std::vector<size_t>{static_cast<size_t>(card)} : pair_from();
 }
 
 std::vector<server::Device> devices_of(const l0::Loader &loader, const Fabric &fab) {

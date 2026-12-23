@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the catalog's "Numerics & kernels" settings: precision and kernel choices.
 // One entry per setting: the field it fills, its bounds and its description (the help panel and the docs row of
 // docs/server-env.md); the default is the field's initialiser.
@@ -8,6 +9,8 @@ namespace xenithium::settings::entries {
 namespace {
 
 constexpr Choice kPrefillMoeChoices[] = {{"auto"}, {"w4a8"}, {"w4a16"}, {"w4a16-fast"}};
+constexpr Choice kW8ExpertActChoices[] = {{"bf16", "bf16 (W8A16, the same numerics as generation)"}, {"int8", "int8 (W8A8, numerics change)"}};
+constexpr Choice kDenseBytesChoices[] = {{"1", "int8 per row (default)"}, {"2", "bf16 dense trunk and lm_head"}};
 constexpr Choice kPrefillDenseChoices[] = {{"w8a16"}, {"w8a8"}, {"w8a8-row"}};
 constexpr Choice kDecodeMoeChoices[] = {{"w4a16"}, {"w4a8"}, {"auto"}};
 constexpr Choice kGdnW4Choices[] = {{"int8", "int8 rows"}, {"int4", "int4 GPTQ (gdn4-calib dir)"}, {"int4-qkvz", "int4 GPTQ in_proj, int8 out_proj"},
@@ -41,6 +44,7 @@ constexpr Choice kPrefillGemmRowsChoices[] = {{"1024", "1,024 (prompts of 2,048+
     {"256", "256 (numerics change; with KV lending)"}, {"128", "128 (numerics change; with KV lending)"}};
 constexpr Choice kPrefillA8BodyChoices[] = {{"auto", "auto (slm on two cards, direct on one)"}, {"slm", "slm (shared-memory staging)"},
     {"direct", "direct (no shared memory)"}};
+constexpr Choice kW8PrefillA8Choices[] = {{"group", "group (one scale per 128 columns)"}, {"off", "off (bf16 activations)"}, {"row", "row (one scale per row)"}};
 constexpr Choice kPrefillA8KeepChoices[] = {{"", "none (every GEMM W4A8)"}, {"gdn+attn", "gdn+attn (only the MLP on W4A8)"}, {"gdn", "gdn"},
     {"down", "down"}};
 constexpr Choice kLmHeadChoices[] = {{"auto", "auto (int4-rescore if the dir has both heads, int4 if int4-only, else int8)"},
@@ -50,6 +54,9 @@ constexpr Choice kLmHeadTilesChoices[] = {{"8"}, {"16"}, {"32"}};
 constexpr Choice kQsaPrefillChoices[] = {{"auto", "auto (xmx where it is built)"}, {"simd", "bf16 (widened KV)"}, {"xmx", "integer XMX on the KV codes"}};
 constexpr Choice kQsaPrefillRowsChoices[] = {{"auto", "auto (256 on xmx, 64 on simd)"}, {"64"}, {"256"}, {"1024"}, {"4096"}};
 constexpr std::string_view kQsaPrefillRowsWords[] = {"auto"};
+constexpr Choice kCsaKvFmtChoices[] = {{"bf16", "bf16 (default, 1024 B per latent row)"},
+    {"fp8", "FP8 E4M3 with per-32 bf16 block scales (~1.88x smaller)"},
+    {"fp4", "FP4 E2M1 with per-32 bf16 block scales (~3.56x smaller)"}};
 
 constexpr Setting kEntries[] = {
     {.key = "XEN_PREFILL_MOE", .flag = "--prefill-moe", .label = "Prefill experts", .group = Group::numerics, .kind = Kind::choice,
@@ -65,6 +72,43 @@ constexpr Setting kEntries[] = {
          "Gives (`w4a8` on four cards): + prompt reading speed, about 3 % over `w4a16`; on one card with Qwen4-35B-A3B about 9 %.\n"
          "Takes (`w4a8`, `w4a16-fast`): - exactness: the output changes slightly.\n"
          "Note: on two cards `w4a8` reads Flash-Next's prompt as fast as `w4a16` (the cold experts' reads set the pace); on one card (640 expert columns, no W4A8 block kernels) slower."},
+    {.key = "XEN_W8_EXPERT_ACT", .flag = "--w8-expert-act", .label = "Prefill int8 expert activations", .group = Group::numerics, .kind = Kind::choice,
+     .bounds = {.choices = kW8ExpertActChoices}, .bind = bind<&serve::Options::w8_expert_act>(), .value_hint = "bf16|int8",
+     .needs = {Capability::moe_numerics}, .output = Output::numerics,
+     .brief = "qwen38, int8 experts (`blueshift-bake rtn --bits 8`): precision of the expert activations while reading the prompt.\n"
+         "\n"
+         "`bf16`  W8A16, the same numerics as generation (the default)\n"
+         "`int8`  W8A8: each row's input and its gated intermediate become int8 codes with one scale per 128 / 64 values, and the experts "
+         "multiply on integer XMX\n"
+         "\n"
+         "Takes (int8): - exactness: the output changes slightly; VRAM for the codes and scales.\n"
+         "Note: the server refuses `int8` on a checkpoint whose experts are not int8. Generation always runs W8A16.\n"
+         "Output: a numerics change with `int8`."},
+    {.key = "XEN_DENSE_BYTES", .flag = "--dense-bytes", .label = "Dense trunk precision", .group = Group::numerics, .kind = Kind::choice,
+     .bounds = {.choices = kDenseBytesChoices}, .bind = bind<&serve::Options::dense_bytes>(), .value_hint = "1|2",
+     .needs = {Capability::moe_numerics}, .output = Output::numerics, .moves_memory = true,
+     .brief = "qwen38, muse_glimmer and the BF16 Qwen3.8-27B: precision of the dense weights in VRAM.\n"
+         "\n"
+         "`1`  int8 converted at load (the default): one scale per row, on muse_glimmer and the BF16 Qwen3.8-27B one per 32 weights "
+         "(their `lm_head` stays bf16)\n"
+         "`2`  bf16 dense trunk and `lm_head` while the shared expert stays int8 and the routed experts keep their checkpoint format; on muse_glimmer every matrix, "
+         "its drafter's too; on the BF16 Qwen3.8-27B every matrix of the model\n"
+         "\n"
+         "Gives (`2`): + quality closer to the BF16 model, especially with 8-bit routed experts.\n"
+         "Takes (`2`): - VRAM for the wider weights, leaving less room for hot experts or KV (muse_glimmer: about 11 GiB per card of two).\n"
+         "Note: an int4 Qwen3.8-27B checkpoint keeps its int4 weights at both values.\n"
+         "Output: a numerics change with `2`."},
+    {.key = "XEN_BF16_TENSORS", .flag = "--bf16-tensors", .label = "Trunk matrices in bf16", .group = Group::numerics, .kind = Kind::text,
+     .bounds = {.empty_ok = true}, .bind = bind<&serve::Options::bf16_tensors>(), .value_hint = "LIST",
+     .needs = {Capability::moe_numerics}, .output = Output::numerics, .moves_memory = true, .file = FileScope::model,
+     .brief = "qwen38: with `--dense-bytes 1`, the int8 trunk matrices to keep in bf16: comma-separated parts of their names, for example "
+         "`hyper_connection,lm_head`.\n"
+         "\n"
+         "`empty`  every trunk matrix in int8\n"
+         "\n"
+         "Gives: + quality closer to the BF16 model for less VRAM than `--dense-bytes 2`.\n"
+         "Note: the shared expert is int8 only.\n"
+         "Output: a numerics change."},
     {.key = "XEN_PREFILL_DENSE", .flag = "--prefill-dense", .label = "Prefill dense trunk", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kPrefillDenseChoices}, .bind = bind<&serve::Options::prefill_dense>(), .value_hint = "w8a8|w8a8-row|w8a16",
      .needs = {Capability::moe_numerics}, .output = Output::numerics,
@@ -98,6 +142,43 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives (int4): + decode speed in long contexts.\n"
          "Takes (int4): - quality: further from the full-precision model than int8. `int4-qkvz` sits between the two on both."},
+    {.key = "XEN_WIRE_RS_HOP3_AG", .label = "TP8 reduce-scatter and all-gather", .group = Group::numerics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .output = Output::numerics, .hidden = true,
+     .brief = "For supported TP8 widths, each card sends one quarter of each row across sockets by default. "
+         "The four cards on each socket gather the results. Set 0 to send full rows."},
+    {.key = "XEN_WIRE_HOP1_BF16", .label = "TP4 and TP8 BF16 first hop", .group = Group::numerics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .output = Output::numerics, .hidden = true,
+     .brief = "TP4 and TP8 use FP32 inputs for the first hop within each socket by default. Set 1 for BF16 inputs. "
+         "Both modes accumulate in FP32."},
+    {.key = "XEN_WIRE_HOP3_INT8", .label = "TP8 INT8 DMA", .group = Group::numerics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "Use symmetric INT8 for the third hop at or above XEN_WIRE_HOP3_INT8_MIN_ROWS. "
+         "Each card uses one scale per token for the shard or full row it sends."},
+    {.key = "XEN_WIRE_HOP3_INT8_MIN_ROWS", .label = "TP8 INT8 DMA threshold", .group = Group::numerics, .kind = Kind::integer,
+     .bounds = {.lo = 1, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "Minimum row count for INT8 when XEN_WIRE_HOP3_INT8 is on. The default is 3. Smaller batches use XEN_WIRE_HOP3_BF16."},
+    {.key = "XEN_WIRE_HOP3_BF16", .label = "TP8 BF16 DMA", .group = Group::numerics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "The third hop uses BF16 by default. Set 0 for FP32."},
+    {.key = "XEN_WIRE_XGMI_KEEPALIVE", .label = "TP8 socket link keep-alive", .group = Group::numerics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "Set 1 on a TP8 host with two AMD EPYC sockets whose xGMI link width is not fixed. During a prompt, four host threads "
+         "read memory of the other socket, so that the link stays wide and the third hop stays fast. They use only the CPUs that "
+         "the process may use. The default is off."},
+    {.key = "XEN_TP8_DMA_MIN_ROWS", .label = "DeepSeek V4 DMA threshold", .group = Group::numerics, .kind = Kind::integer,
+     .bounds = {.lo = 1, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "Minimum rows for DeepSeek V4 TP8 DMA. DeepSeek V4.1 uses DMA at every row count."},
+    {.key = "XEN_TP8_HOP3_HOST", .label = "Legacy TP8 host payloads", .group = Group::numerics, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "Leave unset. The third hop requires device payloads and host flags."},
+    {.key = "XEN_CSA_KV_FMT", .label = "DeepSeek V4.1 CSA KV format", .group = Group::numerics, .kind = Kind::choice,
+     .bounds = {.choices = kCsaKvFmtChoices, .empty_ok = true}, .value_hint = "bf16|fp8|fp4",
+     .delivery = Delivery::environment, .output = Output::numerics, .hidden = true,
+     .brief = "DeepSeek-V4.1 CSA KV cache storage format.\n"
+         "\n"
+         "`bf16`  bf16 latents, 1024 B per row (the default)\n"
+         "`fp8`  FP8 E4M3 latents with per-32 bf16 block scales, 544 B per row\n"
+         "`fp4`  FP4 E2M1 latents with per-32 bf16 block scales, 288 B per row"},
     {.key = "XEN_WIRE", .flag = "--wire", .label = "Two-card wire", .group = Group::numerics, .kind = Kind::choice, .bounds = {.choices = kWireChoices},
      .bind = bind<&serve::Options::wire>(), .value_hint = "bf16|fp32|int8", .needs = {Capability::dense_step}, .output = Output::numerics,
      .brief = "Precision of the numbers the cards exchange while generating.\n"
@@ -371,6 +452,18 @@ constexpr Setting kEntries[] = {
          "Gives (keeping more): + exactness: closer to the `exact` prompt path.\n"
          "Takes (keeping more): - prompt reading speed: part of a8's gain.\n"
          "Names: `qkvz`, `out`, `gdn`, `qkv`, `o`, `attn`, `gu`, `down`, `mlp`, `all`. `FAMILY@L0-L1` picks a range of layers."},
+    {.key = "XEN_W8_PF_A8", .label = "Int8 weights: prefill activations", .group = Group::numerics, .kind = Kind::choice,
+     .bounds = {.choices = kW8PrefillA8Choices, .empty_ok = true}, .value_hint = "group|off|row", .delivery = Delivery::environment,
+     .needs = {Capability::dense_step}, .output = Output::numerics, .hidden = true,
+     .brief = "qwen35 with int8 weights from a BF16 checkpoint (`XEN_DENSE_BYTES` 1): the activations of prompt calls of 33 rows and more.\n"
+         "\n"
+         "`empty`  the model's default: `group`\n"
+         "`group`  int8, one scale per row and 128 columns\n"
+         "`off`  bf16\n"
+         "`row`  int8, one scale per row: too far from the full-precision model (its KLD check failed)\n"
+         "\n"
+         "Gives (group): + prompt reading speed.\n"
+         "Takes (group): - a small numerics change against `off` (both are measured in docs/muse-glimmer-kld.md). - VRAM for one prompt call's codes."},
     {.key = "XEN_LM_HEAD", .flag = "--lm-head", .label = "lm_head format", .group = Group::numerics, .kind = Kind::choice,
      .bounds = {.choices = kLmHeadChoices}, .bind = bind<&serve::Options::lm_head>(), .value_hint = "auto|int8|int4|int4-rescore",
      .needs = {Capability::lm_head_formats}, .moves_memory = true,
@@ -386,7 +479,7 @@ constexpr Setting kEntries[] = {
          "Gives (int4-rescore): + decode speed at int8's quality.\n"
          "Takes (int4-rescore): - VRAM: it keeps both heads, 0.1 GiB per card more than `int8`.\n"
          "Note: qwen38 takes auto (int8), int8 and int4-rescore; its int4 copy is made at load (about 0.27 GiB per card for "
-         "Qwen4-35B-A3B's vocabulary) and it rescores 16 tiles per card."},
+         "Qwen4-35B-A3B's vocabulary) and it rescores 16 tiles per card (in bf16 when `--dense-bytes 2`)."},
     {.key = "XEN_LM_HEAD_TILES", .flag = "--lm-head-tiles", .label = "Two-stage head: tiles per card", .group = Group::numerics, .kind = Kind::integer,
      .bounds = {.lo = 1, .hi = 32, .choices = kLmHeadTilesChoices}, .bind = bind<&serve::Options::lm_head_tiles>(), .unit = "tiles",
      .value_hint = "1..32", .needs = {Capability::two_stage_head}, .hidden = true,
@@ -443,11 +536,12 @@ constexpr Setting kEntries[] = {
          "Output: identical."},
     {.key = "XEN_PREFILL_OWNER_ROWS", .flag = "--prefill-owner-rows", .label = "Two-card prompt rows by owner", .group = Group::numerics,
      .kind = Kind::toggle, .bind = bind<&serve::Options::prefill_owner_rows>(), .value_hint = "0|1", .needs = {Capability::layer_pipeline},
-     .unsupported = Unsupported::refused,
+     .unsupported = Unsupported::refused, .default_note = "`1` for Qwen4 on two cards, else `0`",
      .brief = "qwen38 on two cards: a long prompt's rows are split between the two cards as four cards always split them. Each card mixes, routes and "
          "quantises only its own half of the rows (otherwise both cards repeat that work for every row), and the cards swap the results on the "
          "copy engine while the next part computes.\n"
          "\n"
+         "Not set: on for Qwen4 on two cards (without `XEN_PREFILL_FETCH`), off for Flash-Next.\n"
          "`0`  off: both cards run every row\n"
          "`1`  on\n"
          "\n"

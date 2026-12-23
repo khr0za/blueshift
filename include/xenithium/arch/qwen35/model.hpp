@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen35 whole-model decode on the cards: one sequence, 1-4 rows per step. Also serves arch llama (Nanbeige)
 // and arch flint (Recursive Flint INT4: Config::flint - sliding / full GQA with sinks, the MoE layers through
 // arch::flint::MoeSet, affine weights, the 8-bit embedding, the many-row prefill).
@@ -37,6 +38,7 @@
 #include <vector>
 
 #include "xenithium/arch/common/head_cands.hpp"
+#include "xenithium/arch/common/side_copy.hpp"
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen35/attn.hpp"
 #include "xenithium/arch/qwen35/dflash.hpp"
@@ -48,10 +50,12 @@
 #include "xenithium/arch/qwen35/runtime_vram.hpp"
 #include "xenithium/kernels/linear_attention/gdn.hpp"
 #include "xenithium/kernels/attention/gqa.hpp"
+#include "xenithium/kernels/attention/kv_copy.hpp"
 #include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/load/dense_store.hpp"
 #include "xenithium/model/arch.hpp"
 #include "xenithium/model/checkpoint.hpp"
+#include "xenithium/model/kv_bytes.hpp"
 #include "xenithium/model/kv_lend.hpp"
 #include "xenithium/model/kv_pages.hpp"
 #include "xenithium/model/vision.hpp"
@@ -99,7 +103,7 @@ struct ModelOptions {
   bool prefill_w4_dequant = false;
   // (opt-in, defaults off):
   //   head_w4: the lm_head from the checkpoint's lm_head.qweight / scales / qzeros (int4 g128 symmetric, GPTQ orientation:
-  //            `xenithium-bake head4-calib`) on the W4 GEMM, the drafters' draft-vocabulary rows too (a numerics change);
+  //            `blueshift-bake head4-calib`) on the W4 GEMM, the drafters' draft-vocabulary rows too (a numerics change);
   //   prefill_w4_a8: the many-row W4 GEMMs on int8 activations per (row, 128-k group), s8 x s4 DPAS (the int4 blocks
   //            reordered into s4 operands while staged); runtime-switchable through set_prefill_options; a numerics
   //            switch.
@@ -146,6 +150,7 @@ struct ModelOptions {
   bool prefill_defer = true;
   bool prefill_fused_swiglu = true;  // MLP gate|up with swiglu in its epilogue (w4a16_gemm_pf_swiglu)
   bool prefill_embed_chunk = true;   // one embedding gather over the chunk (false: per 4-row slice through the head)
+  bool prefill_sections = false;     // fill PfProfile::sections (two cards, split and deferred sums, a profiling queue)
   int prefill_chunk_run = 0;         // rows per chunk at run time (multiple of 4, <= prefill_chunk; 0 = prefill_chunk)
   bool gdn_scan = true;  // prefill GDN: full 64-row chunks at absolute multiples of 64 on the chunked scan (gdn_rows.hpp)
   // The checkpoint's MTP drafter (mtp.hpp): loaded when set; its matrices int8 per row (1) or bf16 (2), its KV.
@@ -157,6 +162,7 @@ struct ModelOptions {
   // A DFlash 2 block drafter (dflash.hpp) from this directory instead of the MTP layer (mtp is then ignored): a verify
   // carries up to 8 rows of one sequence (the GDN's 8-row log), the drafter reads the target's features. Its matrices
   // int8 per row (1) or bf16 (2); the draft vocabulary is mtp_vocab.
+  int dense_bytes = 1;  // a BF16 checkpoint's Linears (muse_glimmer, Qwen3.8-27B) as int8 group-32 rows (1) or BF16 (2); an int4 one's stay int4
   std::string dflash_dir;
   int dflash_dense_bytes = 1;
   bool dflash_profile = false;  // diagnostic: DFlashOptions:profile (stage wall times; waits inside the pass)
@@ -310,6 +316,13 @@ struct PfProfile {
   double gdn_parts[3] = {};   // qkvz, out, reduce (the rest of the GDN between them)
   double moe_parts[5] = {};   // arch flint: card 0 GPU ms of the many-row MoE: router, route, gate_up, down, combine
   double split = 0;           // wall ms of the split two-card sums (pair_split_rows), the producers synced first
+  // ModelOptions::prefill_sections (nothing synced): each card's compute queue cut at the two-card waits, ms per kind.
+  // Attention, then + kSections / 2 for the MLP: 0 the norm and the first GEMM on the card's own rows, 1 the wait for the
+  // peer's rows, 2 the norm and the first GEMM on the peer's rows, 3 the rest up to the sum, 4 the wait for the peer's
+  // partial, 5 the sum and its norm.
+  static constexpr int kSections = 12;
+  double sections[2][kSections] = {};
+  double sent[2] = {};  // the MLP partials' copies to the peer (copy engine, beside the sections)
 };
 
 namespace trained_qsa { class Device; }
@@ -351,14 +364,15 @@ namespace trained_qsa { class Device; }
 // one factor for every request. The rotary table holds the context's rows, then each tier's.
 [[nodiscard]] std::vector<int64_t> rope_tier_positions(const Config &cfg, const ModelOptions &opt);
 [[nodiscard]] int64_t rope_table_rows(const Config &cfg, const ModelOptions &opt);
-// The options a load runs with: arch llama / flint's prefill routes over whatever was asked (their kernels' builds).
-[[nodiscard]] ModelOptions arch_options(ModelOptions opt, bool llama, bool flint);
+// The options a load runs with: arch llama / flint's prefill routes over whatever was asked (their kernels' builds), and
+// no W4A8 on dense Linears (Config::w_dense).
+[[nodiscard]] ModelOptions arch_options(ModelOptions opt, bool llama, bool windowed, bool w_dense);
 // Whether a load builds the checkpoint's MTP layer (alone, or beside a block drafter from mtp_from sequences), and the
 // options it builds it with.
 [[nodiscard]] bool loads_mtp(const ModelOptions &opt);
 [[nodiscard]] MtpOptions mtp_options_of(const ModelOptions &opt, bool eight_rows);
 // What Mlp::reserve_rows takes from the model at the load (none: the prefill slices run the decode MLP).
-[[nodiscard]] std::optional<MlpRowsSetup> mlp_rows_setup(const ModelOptions &opt, int cards);
+[[nodiscard]] std::optional<MlpRowsSetup> mlp_rows_setup(const Config &cfg, const ModelOptions &opt, int cards);
 // The k each kernel workspace the load reserves is sized for (the reserve and the memory plan read the same):
 // the W4A8 prefill's activation codes (w4a16_pf_a8_reserve: the widest k a many-row W4 GEMM reads), arch flint's
 // affine row sums (w4a16_pf_aff_reserve: its widest W4 matrix k on a card), the W4A8 decode's codes
@@ -480,6 +494,9 @@ class Model {
   Model(const Model &) = delete;
   Model &operator=(const Model &) = delete;
   ~Model();
+  // Waits until every queue of every card is idle: compute, side (the split's copies), snapshot and copy. No call may
+  // run. The destructor calls it before it frees anything.
+  void drain();
 
   const Config &config() const { return cfg_; }
   int64_t position() const { return pos_; }
@@ -602,6 +619,22 @@ class Model {
   void snap_restore(int slot, int id);
   void snap_fork(int dst, int src, int id);
   void snap_free(int id);
+  // The KV store (core::StepModel::store_*): the paged buffers of card c, a snapshot's host bytes, one for bytes from the
+  // store. store_layout: the text of what those bytes depend on beside the settings (the buffers, the YaRN tiers).
+  // settle_kv: the slot's deferred drafter KV rows are submitted.
+  std::vector<kernels::KvPageBuf> kv_page_bufs(int c) const;
+  const model::KvPages &kv_pages() const { return kvp_; }
+  bool trained_qsa_on() const { return trained_qsa3_ != nullptr; }
+  std::string store_layout() const;
+  void settle_kv(int slot);
+  model::SnapBytes snap_bytes_of(int id);
+  model::SnapBytes snap_new();  // for bytes from the store; snap_set_meta() once they are there
+  static size_t snap_meta_bytes();
+  void snap_set_meta(int id, const std::string &meta);
+  SideCopy &side_copy();
+  void store_close() {  // the end of the server: the store copies nothing any more
+    if (side_copy_) side_copy_->close();
+  }
   void snap_sync();  // every snapshot's host copy done (they run beside the calls; probes time them)
   bool kv_fork_shares() const;  // snap_fork shares the pages below the snapshot (StepModel::kv_fork_shares)
   // Trained-QSA residency (StepModel::prefix_tracked): continuing the slot from snapshot id (-1: its live state) keeps the
@@ -825,7 +858,9 @@ class Model {
 
  private:
   // arch llama / flint: opt_ as arch_options gives it, their W4 GEMMs without W4A8 (model.cpp)
-  void apply_arch_options(bool llama, bool flint);
+  void apply_arch_options();
+  // arch muse_glimmer: a mixer's or MLP's whole output through its own norm, in place, before the residual add
+  sycl::event out_norm(sycl::queue &q, int rows, const sycl::ext::oneapi::bfloat16 *w, sycl::ext::oneapi::bfloat16 *out) const;
   // the decoder norms (kernels::rms_norm plain): 0 = (1 + w), 1 = arch llama's bf16(w x bf16(y)), 2 = arch flint's bf16(w x y)
   int plain_norm() const { return cfg_.flint ? 2 : !cfg_.norm_offset ? 1 : 0; }
   struct DSeg {  // a segment the drafter runs: its slot, the position of its pass-1 row 0, its kept rows
@@ -1001,6 +1036,17 @@ class Model {
   std::vector<std::unique_ptr<Card>> cards_;
   StepProfile prof_;
   PfProfile pf_prof_;
+  struct PfCut {  // prefill_sections: the section before `at` starts ends there; wait >= 0: `at` itself is that section
+    int before = -1, wait = -1;
+    sycl::event at;
+  };
+  bool pf_cuts_on_ = false;
+  int pf_cut_base_ = 0;  // the sub-layer that pf_norm runs in
+  std::vector<PfCut> pf_cuts_[2];
+  std::vector<sycl::event> pf_sent_[2];
+  uint64_t *pf_cut_word_[2] = {};
+  void pf_cut_stamp(int c, int before);  // a cut at the card's queue as it stands
+  void pf_cuts_read();
   struct LhState {  // lhash_on
     int level = 0;
     int64_t capture = -1;
@@ -1042,7 +1088,6 @@ class Model {
   void kv_upload();                        // the host table's changed range to every card (waits)
   // every paged KV buffer of card c; a page copy [n src][n dst] on every card (waits); the copy-on-write of a slot's
   // shared pages it is about to write at pos (and pos - 1)
-  std::vector<kernels::KvPageBuf> kv_page_bufs(int c) const;
   void kv_copy_pairs(const std::vector<int32_t> &pairs);
   void kv_cow(int slot, int64_t pos);
   uint64_t kv_cow_pages_ = 0;  // copy-on-write events (checks)
@@ -1086,7 +1131,11 @@ class Model {
     bool used = false;
     std::vector<void *> host;  // [card]
     std::vector<sycl::event> saved, read;  // [card]: its device-to-host copy done / its last restore's reads done
+    std::shared_ptr<char> lease = std::make_shared<char>();  // the KV store's copies hold it while they use host
+    bool idle() const { return !used && lease.use_count() == 1; }
   };
+  int snap_slot();  // an unused id with its host buffers (-1: every snapshot in use)
+  std::unique_ptr<SideCopy> side_copy_;  // the KV store's (first use)
   // snapshots move through two device staging buffers per card: state <-> staging on the compute queue, staging <-> host
   // as one copy on snap_q_ (snap_copy)
   std::vector<std::optional<sycl::queue>> snap_q_;  // [card]

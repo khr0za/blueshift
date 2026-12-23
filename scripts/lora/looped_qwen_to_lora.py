@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Turn a Looped-Qwen3.8-27B adapter into a plain single-pass PEFT LoRA that `xenithium-server --lora DIR` serves.
+# Changed by khr0za.
+"""Turn a Looped-Qwen3.8-27B adapter into a plain single-pass PEFT LoRA that `blueshift-server --lora DIR` serves.
 
 The Looped-Qwen adapter (https://huggingface.co/sliderforthewin/Looped-Qwen3.8-27B, `gated_workspace`, e.g.
 v3.1/ckpt_200.safetensors + its .json) runs the core layers 24..39 again after a first, plain pass, with a workspace

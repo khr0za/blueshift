@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the catalog's "Model & network" settings: what is served and where clients reach it.
 // One entry per setting: the field it fills, its bounds and its description (the help panel and the docs row of
 // docs/server-env.md); the default is the field's initialiser.
@@ -43,7 +44,7 @@ constexpr Setting kEntries[] = {
          "\n"
          "`empty`  the checkpoint's folder name\n"
          "\n"
-         "Note: a request that names another model gets HTTP 404."},
+         "Note: a request that names another model gets HTTP 404. A server with the default name also answers to `xenithium`, its old one."},
     {.key = "XEN_CHAT_TEMPLATE", .flag = "--chat-template", .label = "Chat template", .group = Group::model_network, .kind = Kind::text,
      .bounds = {.choices = kChatTemplateChoices, .empty_ok = true}, .bind = bind<&serve::Options::chat_template>(),
      .value_hint = "auto|builtin|jinja|FILE", .stub_reads = true, .file = FileScope::model,

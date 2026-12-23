@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · Gated DeltaNet (linear attention) decode block, one card's heads.
 // Semantics (qwen4_exp `linear_attention` layers, from config.json and the checkpoint), per token, per value head:
 // [q|k|v|z] = bf16(x. Wqkvz^T) q, k: key heads x 128; v, z: value heads x 128
@@ -23,7 +24,8 @@
 // double-buffered by it, so the heads that share a key head's conv window never
 // read a window another work-group is rewriting.
 // Launches: qkvz GEMM (int8), core (a / b dots + conv + gates + recurrence + gated norm, one
-// work-group per value head), out GEMM (int8, fp32 partials), pair_reduce. a / b are two dots
+// work-group per value head), out GEMM (int8, fp32 partials), pair_reduce (unless the caller's next launch runs the
+// sum: GdnScratch::pending). a / b are two dots
 // per head over 0.25 MB of weights: the core reads them raw instead of through a GEMM launch.
 #pragma once
 
@@ -138,6 +140,10 @@ struct GdnScratch {
   gdn_bf16 *core = nullptr;  // [8][val_w] (the row shape's rows)
   float *partial = nullptr;  // [8][hidden]
   float *y = nullptr;  // [8][qkvz.n]: the step's projections (several sequences only)
+  // gdn_decode only: set = the cards' sum is left to the caller (comm/wire.hpp PairSum): gdn_decode fills *pending
+  // instead of launching pair_reduce, and GdnEvents::reduce stays empty. The partial then stays in `partial` until the
+  // launch that runs the sum (the next mixer's: residual/hc.hpp, HcPending).
+  PairSum *pending = nullptr;
 };
 
 struct GdnEvents {

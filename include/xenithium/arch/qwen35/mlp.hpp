@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen35 dense SwiGLU MLP on the cards.
 //
 // TP by intermediate column over the two cards: each card holds the columns of its span of the load's table
@@ -16,6 +17,7 @@
 #include "xenithium/arch/qwen35/arch.hpp"
 #include "xenithium/arch/qwen35/mlp_columns.hpp"
 #include "xenithium/arch/qwen35/runtime_vram.hpp"
+#include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/gemm/mlp.hpp"
 #include "xenithium/kernels/gemm/lora.hpp"
 #include "xenithium/kernels/rows.hpp"
@@ -37,6 +39,11 @@ struct MlpLora {
 struct MlpWeights {
   load::W4Weights gate_up;  // [2 ipc][H]
   load::W4Weights down;     // [H][ipc]
+  // Arch muse_glimmer (Config::w_dense): the same two matrices as BF16 or int8 group-32 weights in place of the W4 ones,
+  // on dense_gemm (steps) and pf_dense (many rows). swiglu is a launch of its own, except in the steps of up to 16 rows on int8
+  // group-32 weights: there it runs in the gate | up epilogue (w8g32_gemm_swiglu, the same bits; not when unfused). No deltas.
+  kernels::DenseWeights gate_up_d, down_d;
+  bool dense() const { return gate_up_d.valid(); }
   // The layer's adapter deltas (null: none, the layer runs exactly as without the field). gate / up deltas take the
   // gate | up -> swiglu path: the fused epilogue has no fp32 gate | up to add to.
   const MlpLora *lora = nullptr;

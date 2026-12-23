@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · Mistral 5 NemoChonk-Nano-95B-A7B-Preview multi-card model (TP=2 or 4 on Arc Pro B70).
 #pragma once
 
@@ -10,6 +11,7 @@
 #include "xenithium/arch/common/head_cands.hpp"
 #include "xenithium/arch/nemochonk/arch.hpp"
 #include "xenithium/arch/nemochonk/kernels.hpp"
+#include "xenithium/arch/nemochonk/kv_extents.hpp"
 #include "xenithium/kernels/comm/wire.hpp"
 #include "xenithium/kernels/gemm/dense.hpp"
 #include "xenithium/kernels/head/head.hpp"
@@ -24,6 +26,7 @@ enum class DraftHead { shared, int8, int4 };
 struct ModelOptions {
   int64_t context = 32768;
   int slots = 2;
+  int64_t kv_pool_tokens = -1;  // KV that the slots share, in tokens; -1 = what fits beside every expert, at least one context
   int prefill_chunk = 4096;
   int threads = 16;
   bool dense_int8 = true;    // per-row INT8 quantization for dense trunk GEMMs (halves dense VRAM & BW)
@@ -55,11 +58,18 @@ class Model {
   Model(const Model &) = delete;
   Model &operator=(const Model &) = delete;
   ~Model();
+  void drain();  // waits until every queue on every card is idle
 
   const Config &config() const { return cfg_; }
   const LoadStats &load_stats() const { return stats_; }
   int slots() const { return slots_; }
   int64_t capacity() const { return cap_; }
+  // The KV pool (KvExtents). kv_reserve may move the ranges of other slots.
+  int64_t kv_pool_tokens() const { return kv_.pages() * KvExtents::kPage; }
+  int64_t kv_free_tokens() const { return kv_.free() * KvExtents::kPage; }
+  int64_t kv_held_tokens(int slot) const { return kv_.held(slot) * KvExtents::kPage; }
+  bool kv_reserve(int slot, int64_t tokens);
+  void kv_trim(int slot, int64_t tokens) { kv_.trim(slot, (tokens + KvExtents::kPage - 1) / KvExtents::kPage); }
   int prefill_chunk() const { return chunk_; }
   int cards() const { return nc_; }
   bool has_mtp() const { return mtp_loaded_; }
@@ -113,6 +123,9 @@ class Model {
 
   void load_weights(const l0::Loader &loader, const std::string &model_dir, DraftHead draft_head);
   void alloc_state_and_scratch();
+  void alloc_kv(const l0::Loader &loader, size_t expert_bytes);
+  size_t kv_base(int slot) const { return static_cast<size_t>(kv_.base(slot) * KvExtents::kPage); }  // the slot's row of position 0
+  int32_t kv_page(int slot) const { return static_cast<int32_t>(kv_.base(slot)); }
   void exchange_index_rows(int rows, bool decode);
   void run_blocks(int rows, bool is_prefill, int prefill_slot, int64_t pos0,
                   int64_t decode_grid_len, int verify_n_segs = 0, int verify_seg_rows = 0);
@@ -125,8 +138,9 @@ class Model {
   sycl::event gemm_card_ev(int c, int rows, const bf16 *x, const kernels::DenseWeights &w, float *y_f32, bf16 *y_b16 = nullptr);
   void ensure_index_scores();
   std::pair<sycl::event, sycl::event> run_experts(int c, int rows, const uint8_t *const *w1_data, const uint8_t *const *w1_scale,
-                                                  const uint8_t *const *w2_data, const uint8_t *const *w2_scale);
+                                                  const uint8_t *const *w2_data, const uint8_t *const *w2_scale, float *out);
   // out = the cards' sum of part, on every card; the members name each card's buffers.
+  void graph_room();
   sycl::event all_reduce(int rows, int n, float *CardMem::*part, bf16 *CardMem::*out);
   struct SplitSum;  // one sum over the cards of a prompt's rows: every card's queues, partial, result and lane
   SplitSum split_sum(int rows, int n, float *CardMem::*part, bf16 *CardMem::*out);
@@ -134,7 +148,7 @@ class Model {
   sycl::event sum_experts(int c, int rows, const uint8_t *const *w2_data, const uint8_t *const *w2_scale);
   void route_experts(int c, int rows, const LayerWeights &lw);
   void write_mixer_read_ffn(int c, int rows, const LayerWeights &lw);
-  void shared_expert(int c, int rows, const LayerWeights &lw);
+  void shared_expert(int c, int rows, const LayerWeights &lw, float *out);
   void run_moe_beside_sums(int rows, size_t block);
   void link_cards(int max_rows);
   void mtp_fuse(int rows, const int32_t *const tok_in[kMaxCards], const bf16 *const h_in[kMaxCards]);
@@ -151,6 +165,7 @@ class Model {
   std::vector<std::pair<int, sycl::event>> prof_evs_;
   LaunchLog prof_log_;
 
+  const l0::Loader &loader_;
   Fabric &fab_;
   Config cfg_;
   int nc_ = 2;
@@ -172,12 +187,14 @@ class Model {
   std::vector<sycl::event> h_meta_evs_;
   int32_t *h_tokens_ = nullptr;
   int32_t *h_slots_ = nullptr;
+  int32_t *h_kv_pages_ = nullptr;  // each row's slot as its first KV page: the kernels address page x kPage + position
   int64_t *h_positions_ = nullptr;
   int32_t *h_seg_slots_ = nullptr;
   int32_t *h_seg_keep_ = nullptr;
   int32_t *h_gather_rows_ = nullptr;
   int32_t *h_lm_gather_ = nullptr;
   int32_t *h_slots_chain_ = nullptr;
+  int32_t *h_kv_pages_chain_ = nullptr;
   int64_t *h_positions_chain_ = nullptr;  // [8 * kMaxVerifyRows] (per chained MTP depth)
   int32_t *h_seg_recs_ = nullptr;         // [kMaxVerifyRows * kSegRec] for coupled draft_gumbel
   kernels::DraftNoiseRec *h_noise_ = nullptr;
@@ -186,6 +203,8 @@ class Model {
   std::unique_ptr<arch::HeadCands> cands_;
 
   std::vector<int64_t> pos_;  // [slots]
+  KvExtents kv_;
+  int64_t kv_pool_opt_ = -1, kv_moves_ = 0;
   std::vector<bool> mtp_needs_prev_;  // [slots] refresh MTP KV row (pos-1) on next prefill after cache resume/restore
   struct SnapEntry {
     bool used = false;

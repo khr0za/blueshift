@@ -1,2 +1,9 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="32" height="32" viewBox="0 0 32 32" shape-rendering="crispEdges" role="img" aria-label="Xenithium"><rect x="1" y="1" width="6" height="6" rx="1" fill="#009486"></rect><rect x="9.5" y="1.5" width="5" height="5" rx="0.5" fill="none" stroke="#121826" stroke-width="1"></rect><rect x="17.5" y="1.5" width="5" height="5" rx="0.5" fill="none" stroke="#121826" stroke-width="1"></rect><rect x="25" y="1" width="6" height="6" rx="1" fill="#009486"></rect><rect x="1.5" y="9.5" width="5" height="5" rx="0.5" fill="none" stroke="#121826" stroke-width="1"></rect><rect x="9" y="9" width="6" height="6" rx="1" fill="#009486"></rect><rect x="17" y="9" width="6" height="6" rx="1" fill="#009486"></rect><rect x="25.5" y="9.5" width="5" height="5" rx="0.5" fill="none" stroke="#121826" stroke-width="1"></rect><rect x="1.5" y="17.5" width="5" height="5" rx="0.5" fill="none" stroke="#121826" stroke-width="1"></rect><rect x="9" y="17" width="6" height="6" rx="1" fill="#009486"></rect><rect x="17" y="17" width="6" height="6" rx="1" fill="#009486"></rect><rect x="25.5" y="17.5" width="5" height="5" rx="0.5" fill="none" stroke="#121826" stroke-width="1"></rect><rect x="1" y="25" width="6" height="6" rx="1" fill="#009486"></rect><rect x="9.5" y="25.5" width="5" height="5" rx="0.5" fill="none" stroke="#121826" stroke-width="1"></rect><rect x="17.5" y="25.5" width="5" height="5" rx="0.5" fill="none" stroke="#121826" stroke-width="1"></rect><rect x="25" y="25" width="6" height="6" rx="1" fill="#009486"></rect></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Blueshift">
+<title>Blueshift</title>
+<linearGradient id="b" gradientUnits="userSpaceOnUse" x1="6.5" y1="0" x2="121.5" y2="0">
+<stop stop-color="#ff6243"/>
+<stop offset="0.42" stop-color="#aa5ade"/>
+<stop offset="0.75" stop-color="#2a6fff"/>
+</linearGradient>
+<path fill="none" stroke="url(#b)" stroke-width="11" stroke-linecap="round" d="M6.5 64C12.2 40.4 17.6 18 23.9 18C35.3 18 43.8 110 55.2 110C64.1 110 70.8 18 79.8 18C86.9 18 92.2 110 99.3 110C104.9 110 109.1 18 114.7 18C117.2 18 119.3 40.4 121.5 64"/>
+</svg>

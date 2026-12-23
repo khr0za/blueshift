@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the architecture interface: what every supported model family provides.
 // The engine is multi-model. Everything above this interface (inspect tool, loader,
 // placement, server) is written against `Arch`; everything model-specific (tensor
@@ -113,7 +114,9 @@ struct DenseSpec {
   // then holds it exactly like a w4 tensor (DeviceTensor:store == w4).
   // w4d: a GPTQ int4 Linear (`name` is its `qweight` [k/8][n], `scales` [k/128][n] and the symmetric `qzeros` beside it)
   // dequantised at load (value = scale x (code - 8)) to the dense precision `dense_bytes, stored as that matrix.
-  enum class Store : uint8_t { i8, bf16, raw, w4, w4r, w4d };
+  // i8g32: a BF16 Linear [n][k] quantised at load to int8 codes with one bf16 scale per (row, 32 consecutive k):
+  // DenseKind::i8g32. A cols split needs slices of whole 32-k groups, so a card's codes and scales are the whole matrix's.
+  enum class Store : uint8_t { i8, bf16, raw, w4, w4r, w4d, i8g32 };
   // w4 orientation: ct = compressed-tensors `weight_packed` [n][k/8] + `weight_scale` [n][k/128];
   // gptq = AutoRound / GPTQ `qweight` [k/8][n] + `scales` [k/128][n] + `qzeros` [k/128][n/8] (must be the
   // symmetric 0x77777777 words). Both land in the same W4 block layout on the card.
@@ -138,6 +141,7 @@ struct DenseSpec {
   // QSA k / v: 2 kv heads); with fewer heads than cards, card c takes head c x append_heads / cards whole (TP4: cards
   // 2h and 2h + 1 hold kv head h), else its own 1/cards. 0 = the plain split.
   int append_heads = 0;
+  int append_heads_from = 0;  // the first appended tensor append_heads counts for; the ones before it take the plain split
   // qwen38 TP4 with the KV split by tokens (kernels/attention/qsa.hpp): under a rows split, after this card's own rows
   // and before the appended ones, the first `peer_keep` rows of every `peer_block` rows of the partner's (card ^ 1) slice
   // (the partner's q heads without their gates: blocks of q | gate = 512 rows, keep 256). 0 = none.
@@ -156,6 +160,10 @@ struct DenseSpec {
   util::CardSpans spans{};
   std::string key;  // the store's name for it (empty = name): one tensor stored twice under two names
   bool w4_mse = false;  // w4r: the scale by an MSE clip search (alpha 0.70..1.0 of the RTN scale), not plain RTN
+  // i8 under a cols split: each row's scale and codes come from the whole source row, and the card keeps its columns of
+  // them. The cards then hold exactly the replicated matrix's codes and scales (glm53's shared expert: the same bits as
+  // before the split). Off: each card's own scale from its columns.
+  bool row_scale_all = false;
   int dense_bytes = 2;  // w4d only: the dense precision 1 = int8 per row, 2 = bf16
 };
 

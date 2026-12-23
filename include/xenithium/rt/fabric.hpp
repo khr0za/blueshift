@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · one Level Zero context over several cards.
 // The all-reduce needs this and nothing else does: Level Zero only permits a
 // peer copy between devices that share a context, and the design's wire is a peer
@@ -23,6 +24,8 @@ class Fabric {
   // profiling: the compute queues record event timestamps (probes and tests read them). Servers pass false unless a
   // profile is requested: every submit to a profiling queue costs extra host time.
   Fabric(const l0::Loader &loader, std::vector<size_t> ranks, bool profiling = true);
+  // A contiguous TP group. The parent owns the shared native context and must outlive the group.
+  Fabric(Fabric &parent, size_t first, size_t count);
   bool profiling() const { return profiling_; }
   // the property list of a compute queue (in order, plus profiling when on); side queues of a model take the same
   static sycl::property_list queue_props(bool profiling);
@@ -53,14 +56,25 @@ class Fabric {
   // resident, and the driver may leave that to the first kernel or copy that reads it. A load that sized the hot
   // experts or a KV pool by the free VRAM would hand out the memory of the buffers no kernel had touched yet.
   void *alloc(size_t r, size_t bytes);
-  void *alloc_host(size_t bytes, l0::MemKind kind = l0::MemKind::Host) { return ctx_.alloc(bytes, kind, nullptr); }
+  // Shared buffers follow the first rank of this TP group.
+  void *alloc_host(size_t bytes, l0::MemKind kind = l0::MemKind::Host) { return alloc_host(0, bytes, kind); }
+  void *alloc_host(size_t r, size_t bytes, l0::MemKind kind = l0::MemKind::Host);
+
+  using Graph = sycl::ext::oneapi::experimental::command_graph<sycl::ext::oneapi::experimental::graph_state::executable>;
+  // Submit all ranks before returning. The caller can overlap lookahead with execution.
+  void replay(std::span<const Graph> graphs);
+  void wait_compute();
   // Device memory on rank r that kernels on the other ranks may also store to / load
   // from: made resident on every rank, then exported (an IPC handle, kept until release). Without the residency a
   // peer kernel access faults and the device is lost; without the export some of a peer's stores land wrong (whole
   // 64-byte pieces read back as zeros or stale words, no timeout: a two-card exchange of 20,000 rounds x 64 slots
   // got 68-4,000 wrong slots per run, 0 once exported). Mailboxes only: peer residency may mirror the buffer
   // into host RAM (compute-runtime #968), so keep these small.
-  void *alloc_mailbox(size_t r, size_t bytes);
+  // With host_mailbox, use pinned host USM inside the same native context.
+  void *alloc_mailbox(size_t r, size_t bytes, bool host_mailbox = false);
+  // With all users idle, save the initial contents of host mailboxes or restore a saved image.
+  void mail_seal();
+  void mail_restore();
   // Readies device memory of rank r (from alloc, at least kPeerCopyReadyBytes) for copies that the other ranks' queues
   // make into it (the four-card copy path, kernels/comm/wire.hpp). The first copy a card makes into another card's
   // plain allocation has the runtime export it, import and bind it on the copying card, and the host blocks until the
@@ -74,6 +88,9 @@ class Fabric {
   void ready_for_peer_copies(size_t r, std::span<void *const> ps);
   static constexpr size_t kPeerCopyReadyBytes = 64;  // one cache line
   void release(void *ptr);
+  // Waits until each card's compute queue and copy queue are idle. A model's own queues (side, snapshot) are the
+  // model's to wait (Model::drain).
+  void drain();
 
   // Driver's answer, not a promise: a peer copy across VMM blocks can still hang
   // (compute-runtime #995), which is exactly what the probe is for.
@@ -82,6 +99,7 @@ class Fabric {
 
  private:
   std::vector<size_t> ranks_;
+  std::vector<int> nodes_;
   bool profiling_ = true;
   rt::PairRows pair_rows_;
   std::vector<ze_device_handle_t> devs_;
@@ -92,6 +110,16 @@ class Fabric {
   std::vector<sycl::queue> compute_;
   std::vector<l0::Queue> copy_;
   std::unordered_map<void *, ze_ipc_mem_handle_t> exported_;  // alloc_mailbox's exports, put back on release
+  struct HostMail {
+    void *ptr;
+    size_t bytes;
+    bool sealed = false;
+    uint32_t fill = 0;
+    std::vector<std::byte> image{};
+  };
+  std::vector<HostMail> mail_;
+  struct Replay;
+  std::shared_ptr<Replay> replay_;
 };
 
 }  // namespace xenithium

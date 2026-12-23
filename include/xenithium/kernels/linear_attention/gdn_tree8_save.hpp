@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · where the 8-row GDN tree core keeps a draft tree's only saved state, as a pure function of the launch
 // profile and the call. A branch row's parent state is saved when its first child starts and restored for the next
 // child: with several saved rows always in GdnState::tree_S; with one (aux bit 48, rows.hpp) either in the

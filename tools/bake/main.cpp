@@ -1,14 +1,21 @@
-// xenithium-bake: offline quantisation + calibration of a checkpoint into the engine's formats.
-// xenithium-bake calib --datasets DIR --model MODEL_DIR --out FILE [--samples 512] [--seqlen 2048]
+// Changed by khr0za.
+// blueshift-bake: offline quantisation + calibration of a checkpoint into the engine's formats.
+// blueshift-bake calib --datasets DIR --model MODEL_DIR --out FILE [--samples 512] [--seqlen 2048]
 // [--seed 42] [--threads 32]
 // Builds the calibration mix (calib.hpp) and writes it as an XCB1 token file.
-// xenithium-bake synth --src BF16_DIR [...] (synth.cpp)
+// blueshift-bake synth --src BF16_DIR [...] (synth.cpp)
 // AutoRound on one real layer's experts with synthetic inputs: RTN vs tuned.
-// xenithium-bake rtn --src BF16_DIR --out DIR [--layers A-B] (experts.cpp)
-// The RTN baseline bake of the routed experts, in the export layout.
-// xenithium-bake check-layout --src BF16_DIR --ref W4A16_DIR (experts.cpp)
+// blueshift-bake rtn --src BF16_DIR --out DIR [--layers A-B] [--bits 4|8] (experts.cpp)
+// The RTN baseline bake of the routed experts, in the export layout (--bits 8: int8 rows, format w8r1).
+// blueshift-bake check-layout --src BF16_DIR --ref W4A16_DIR (experts.cpp)
 // Our export vs a reference int4 checkpoint, both against BF16.
-// xenithium-bake ple --src BF16_DIR --out DIR [--shards A-B] (ple.cpp)
+// blueshift-bake gguf-pack --gguf DIR --out DIR [--layers A-B,C] (gguf_pack.cpp)
+// A GLM-5.3-Flash model folder from its GGUF files; the routed experts stay in the GGUF.
+// blueshift-bake gguf-pack-ds4 --gguf SHARD1.gguf --out DIR [--dry-run] (gguf_pack_ds4.cpp)
+// DeepSeek-V4-Flash-0731, including native MXFP4 routed experts.
+// blueshift-bake gguf-pack-ds41 --gguf SHARD1.gguf --out DIR [--layers A-B,C] (gguf_pack_ds41.cpp)
+// The same for DeepSeek-V4.1-Flash.
+// blueshift-bake ple --src BF16_DIR --out DIR [--shards A-B] (ple.cpp)
 // The PLE n-gram table as int8 rows (fp32 scale per row).
 // Tuning runs on the GPUs: --gpus N (default every GPU). The host cores feed them (weight
 // streaming, the per-step reduction, packing); there is no CPU tuning worker.
@@ -41,6 +48,7 @@ Args parse(int argc, char **argv, int from) {
   return a;
 }
 
+#ifndef XENITHIUM_BAKE_GGUF_ONLY
 int cmd_calib(const Args &a) {
   const std::string root = a.str("datasets", home() + "/ai/datasets"), model = a.str("model", home() + "/models/qwen38-w4a16");
   const std::string out = a.str("out");
@@ -68,16 +76,23 @@ int cmd_calib(const Args &a) {
   return 0;
 }
 
+#endif
+
 }  // namespace
 
 int main(int argc, char **argv) {
   if (argc < 2) {
-    std::fprintf(stderr, "usage: xenithium-bake calib|synth|rtn|check-layout|ple|selftest-calib|tune|assemble|pack-native|mtp|mtp-tune|mtp-states|head-capture|head-calib|kld|prompts|head4-calib|gdn4-calib [--options]\n");
+#ifdef XENITHIUM_BAKE_GGUF_ONLY
+    std::fprintf(stderr, "usage: blueshift-bake gguf-pack|gguf-pack-ds4|gguf-pack-ds41 [--options]\n");
+#else
+    std::fprintf(stderr, "usage: blueshift-bake calib|synth|rtn|check-layout|ple|selftest-calib|tune|assemble|pack-native|mtp|mtp-tune|mtp-states|head-capture|head-calib|kld|prompts|head4-calib|gdn4-calib|gguf-pack|gguf-pack-ds4|gguf-pack-ds41 [--options]\n");
+#endif
     return 2;
   }
   const std::string cmd = argv[1];
   const Args a = parse(argc, argv, 2);
   try {
+#ifndef XENITHIUM_BAKE_GGUF_ONLY
     if (cmd == "calib") return cmd_calib(a);
     if (cmd == "synth") return xenithium::bake::cmd_synth(a);
     if (cmd == "rtn") return xenithium::bake::cmd_rtn(a);
@@ -98,6 +113,10 @@ int main(int argc, char **argv) {
     if (cmd == "gdn4-calib") return xenithium::bake::cmd_gdn4_calib(a);
     if (cmd == "dense-tune") return xenithium::bake::cmd_dense_tune(a);
     if (cmd == "dense-assemble") return xenithium::bake::cmd_dense_assemble(a);
+#endif
+    if (cmd == "gguf-pack") return xenithium::bake::cmd_gguf_pack(a);
+    if (cmd == "gguf-pack-ds4") return xenithium::bake::cmd_gguf_pack_ds4(a);
+    if (cmd == "gguf-pack-ds41") return xenithium::bake::cmd_gguf_pack_ds41(a);
   } catch (const std::exception &e) {
     std::fprintf(stderr, "bake %s: %s\n", cmd.c_str(), e.what());
     return 1;

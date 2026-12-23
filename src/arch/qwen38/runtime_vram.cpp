@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
 
 #include <algorithm>
@@ -21,6 +22,7 @@
 #include "xenithium/kernels/linear_attention/gdn_scan.hpp"
 #include "xenithium/kernels/moe/moe_rows.hpp"
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/util/fused.hpp"
 
 namespace xenithium::arch::qwen38 {
 
@@ -102,6 +104,8 @@ kernels::MoeShape model_moe_shape(const Config &cfg, const ModelOptions &opt, in
   // decode W4A8 (the prefill path's numerics; tp only); by default as the checkpoint was tuned
   s.a8 = (opt.decode_moe_a8 < 0 ? cfg.act_bits == 8 : opt.decode_moe_a8 != 0) && opt.moe_tp;
   s.rows_cap = step_capacity(opt);  // the MoE's scratch by the largest step
+  s.w8_fused = util::fused(util::Fused::w8_shared);
+  s.w8a8_fused = util::fused(util::Fused::w8a8_quant);
   return s;
 }
 
@@ -273,7 +277,7 @@ PrefillBytes prefill_bytes(const Config &cfg, const ModelOptions &opt, const Mod
   // its fe_y), so at least hidden per row then.
   const size_t part_ld = std::max<size_t>(static_cast<size_t>(k::kHcDownKs) * static_cast<size_t>(d.lora_ld), opt.mtp_dir.empty() ? 0 : H);
   z.hc_part = rows * part_ld * 4;
-  if (opt.prefill_dense_a8) {  // one W8A8 scratch per card, sized for the widest input (the HC down's S x hidden)
+  if (opt.prefill_dense_a8 && opt.dense_bytes == 1) {  // one W8A8 scratch per card, sized for the widest input (the HC down's S x hidden)
     z.a8_q = rows * W;
     z.a8_s = k::pf_a8_scales(R, static_cast<int>(W)) * 4;
   }

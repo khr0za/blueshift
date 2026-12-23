@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · Qwen3.8 Flash-Next's serving backend: TP2 + EP2 (its experts spread over both cards), TP4, or TP1 on one
 // card (every expert whole); the hot-expert placement, the MTP drafter checkpoint (--mtp, TP2), step graphs recorded
 // ahead for every QSA bound bucket.
@@ -7,6 +8,7 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <memory>
 #include <numeric>
 #include <optional>
@@ -48,7 +50,7 @@ constexpr int kDenseOneDnnRows = 1024;  // rows per call from which the int8 tru
 // The rows a decode step may carry when --step-rows is 0 (the model's default). Four cards take the 64-row shape: the
 // budget follows the stream count (StepModelAdapter::step_rows_at: 16 rows below 6 streams, 32 from 6, 64 from 9), so
 // few streams keep their narrow steps. Its cost is the 64-row step's scratch (plan(): 0.42 GiB per card, 3-4 % of the
-// KV pool's tokens). One and two cards keep 16 (their wider steps are opt-in).
+// KV pool's tokens). One and two cards keep 16 (their wider steps are opt-in: 32, and on two cards with 8-bit experts 64).
 constexpr int kDefaultStepRows = kernels::kStepRows16, kDefaultStepRowsTp4 = kernels::kStepRows64;
 int step_rows_of(const serve::Options &o) { return o.step_rows_or(o.tp == 4 ? kDefaultStepRowsTp4 : kDefaultStepRows); }
 // The model's step capacity for it (ModelOptions::step_rows_cap): 0 = its 32-row default, or the wide shape asked for.
@@ -72,12 +74,25 @@ bool every_card_runs_w4a8_blocks(const Config &c, int cards, const util::CardSpa
 // card takes it where the W4A8 block kernels serve its expert columns (Qwen4-35B-A3B's 512: prompt read +9.2 % over the
 // W4A16 blocks at 32K); one card without that shape (Flash-Next's 640 columns) has only the older per-segment W4A8 and
 // keeps w4a16. Two cards keep w4a16: their W4A8 blocks read the prompt at the same speed (the cold experts' reads set the
-// pace there) and change the numerics. FP8 experts have one form, W8A16 (experts_option_conflict refuses the int4 forms).
+// pace there) and change the numerics. FP8 experts have one form, W8A16 (experts_option_conflict refuses the int4 forms);
+// int8 experts take theirs from --w8-expert-act.
 std::string_view prefill_moe_of(const serve::Options &o, const Config &c, const util::CardSpans &expert_spans) {
   if (o.prefill_moe != "auto") return o.prefill_moe;
-  if (c.fp8_experts()) return "w4a16";
+  if (c.w8_experts()) return "w4a16";
   const bool a8_blocks = o.tp == 4 || (o.tp == 1 && every_card_runs_w4a8_blocks(c, o.tp, expert_spans));
   return a8_blocks ? "w4a8" : "w4a16";
+}
+
+// ModelOptions::prefill_moe_a8: the int4 experts' W4A8 (--prefill-moe), or the int8 experts' W8A8 (--w8-expert-act int8).
+bool prefill_moe_a8_of(const serve::Options &o, const Config &c, const util::CardSpans &expert_spans) {
+  const bool w8a8 = o.w8_expert_act == "int8";
+  if (w8a8 && !c.int8_experts())
+    throw serve::OptionError(backend_rule(BackendRule::experts), "--w8-expert-act int8 needs int8 experts (blueshift-bake rtn --bits 8); this checkpoint has none");
+  if (!c.int8_experts()) return prefill_moe_of(o, c, expert_spans) == "w4a8";
+  if (o.prefill_moe == "w4a8")
+    throw serve::OptionError(backend_rule(BackendRule::experts),
+                             "int8 experts have no W4A8 form (--prefill-moe w4a8; take auto, and --w8-expert-act int8 for int8 activations)");
+  return w8a8;
 }
 
 // --mtp DIR, or self: the MTP layer shipped in the model's own checkpoint (Qwen4: mtp.*, in the target's expert format),
@@ -133,12 +148,37 @@ void qsa_prefill_options(const serve::Options &o, const Config &c, ModelOptions 
   mo.qsa_prefill_rows = o.qsa_prefill_rows;
 }
 
+// Whether this process's environment or command line names a setting (serve::Options holds values, not where they came
+// from; a settings file's value looks like the default's here).
+bool setting_named(const char *key, std::string_view flag) {
+  if (util::env_set(key)) return true;
+  std::ifstream args("/proc/self/cmdline", std::ios::binary);
+  for (std::string a; std::getline(args, a, '\0');)
+    if (a == flag) return true;
+  return false;
+}
+
+// --drafter-feature: Qwen4's drafter was trained on the attention's input, so stream-mean, the option's default, counts
+// for Qwen4 only when named.
+std::string drafter_feature_of(const serve::Options &o, const Config &c) {
+  if (c.family == Config::Family::qwen4 && !setting_named("XEN_DRAFTER_FEATURE", "--drafter-feature")) return "attention-input";
+  return o.drafter_feature;
+}
+
+// --prefill-owner-rows: on for Qwen4 on two cards (16K prompts +16 %, the same bits) unless it is named or the
+// layer-ahead expert fetch, which it cannot run beside, is on (its auto, -1, is one card's only). Flash-Next is slower
+// with it.
+bool prefill_owner_rows_of(const serve::Options &o, const Config &c) {
+  if (c.family == Config::Family::qwen4 && o.tp == 2 && o.prefill_fetch <= 0 && !setting_named("XEN_PREFILL_OWNER_ROWS", "--prefill-owner-rows")) return true;
+  return o.prefill_owner_rows;
+}
+
 // The load's options with the routed experts on `spans` (ModelOptions::expert_spans): what model_options hands the
 // load and the plan once it resolved the table, and what --tp-split auto plans each legal table with.
 ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig &cfg, const util::CardSpans &spans) {
   ModelOptions mo;
   mo.slots = o.slots;
-  mo.step_rows_cap = step_rows_cap_of(o);  // 64- or 128-row steps (four cards)
+  mo.step_rows_cap = step_rows_cap_of(o);  // 64-row steps (four cards, or two with 8-bit experts) or 128-row steps (four cards)
   mo.context = o.context;
   mo.yarn_tiers = o.yarn_tiers == "on";  // YaRN per request past the trained positions
   mo.kv = o.kv == "bf16" ? kernels::QsaKv::bf16 : o.kv == "int8-v4" ? kernels::QsaKv::i8v4 : kernels::QsaKv::i8;
@@ -151,18 +191,26 @@ ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig 
   mo.reserve_gib = o.reserve_gib + vision_plan(o, cfg).max_gib();  // the tower's VRAM stays free for it
   mo.graphs = o.graphs;
   mo.prefill_graphs = o.prefill_graphs;
-  mo.prefill_owner_rows_tp2 = o.prefill_owner_rows;
+  mo.prefill_owner_rows_tp2 = prefill_owner_rows_of(o, Config::parse(cfg));
   mo.ple_ram = o.ple_ram;
   mo.ple_read_ahead = o.ple_read_ahead && !o.ple_ram;  // (in RAM: nothing to read ahead)
   mo.prefill_chunk = o.prefill_chunk > 0 ? o.prefill_chunk : 4096;
   // The routed experts' columns per card, resolved once for the load and its plan (expert_spans_of): every shape, blob
   // layout and size below reads this table.
   mo.expert_spans = spans;
-  mo.prefill_moe_a8 = prefill_moe_of(o, Config::parse(cfg), mo.expert_spans) == "w4a8";
+  mo.prefill_moe_a8 = prefill_moe_a8_of(o, Config::parse(cfg), mo.expert_spans);
   mo.prefill_moe_bias = o.prefill_moe == "w4a16-fast";
+  mo.dense_bytes = o.dense_bytes;
+  for (std::stringstream parts(o.bf16_tensors); parts.good();)
+    if (std::string part; std::getline(parts, part, ',') && !part.empty()) {
+      if (part.find("shared") != std::string::npos) throw std::invalid_argument("qwen38: --bf16-tensors " + part + " (the shared expert is int8 only)");
+      mo.bf16_tensors.push_back(part);
+    }
   mo.prefill_dense_a8 = o.prefill_dense == "w8a8" || o.prefill_dense == "w8a8-row";
   mo.prefill_dense_a8_row = o.prefill_dense == "w8a8-row";
   mo.prefill_wire_bf16 = o.prefill_wire == "bf16";  // auto = fp32 (a numerics change: opt-in)
+  // --wire: Qwen4 only (settings.cpp), bf16 by default as qwen35. Flash-Next keeps its fp32 decode sums
+  mo.decode_wire_bf16 = o.wire == "bf16" && Config::parse(cfg).family == Config::Family::qwen4;
   // --prefill-gemm onednn = the int8 trunk's prefill calls of >= kDenseOneDnnRows rows on oneDNN (same bits), only with
   // prefill chunks of >= 2 x kDenseOneDnnRows rows (below, the per-call repack outweighs it)
   mo.prefill_dense_onednn = o.prefill_gemm == "onednn" && mo.prefill_chunk >= 2 * kDenseOneDnnRows ? kDenseOneDnnRows : 0;
@@ -171,7 +219,7 @@ ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig 
   mo.prefill_fetch = o.prefill_fetch;
   mo.ple_dir = o.ple_dir;  // --ple-dir: the n-gram table from another folder (empty: the model's)
   if (o.lm_head == "int4") throw std::invalid_argument("qwen38: --lm-head int4 alone is not served (use int4-rescore)");
-  mo.head_rescore = o.lm_head == "int4-rescore" ? Head::kRescoreTiles : 0;  // auto / int8 = the int8 head
+  mo.head_rescore = o.lm_head == "int4-rescore" ? Head::kRescoreTiles : 0;  // auto / int8 = the int8 / bf16 head
   // the decode k-split tuning switches (decode_ksplits.hpp: 0 = the kernels' own; a bad value is refused)
   std::tie(mo.moe_gu_ksplit, mo.moe_dn_ksplit) = parse_decode_ksplits("XEN_MOE_DEC_KS", util::env_text("XEN_MOE_DEC_KS"), "gate_up,down");
   std::tie(mo.hc_dec_down_ksplit, mo.hc_dec_up_ksplit) = parse_decode_ksplits("XEN_HC_DEC_KS", util::env_text("XEN_HC_DEC_KS"), "down,up");
@@ -208,7 +256,7 @@ ModelOptions model_options_at(const serve::Options &o, const model::ModelConfig 
     mo.dflash_tree = mo.mtp_dir.empty() ? o.drafter_tree : 0;
     mo.dflash_tree_seqs = o.drafter_tree_seqs;
     mo.dflash_tree_noise = arch::tree_noise_of(o.drafter_tree_noise);
-    mo.dflash_feature = o.drafter_feature == "attention-input" ? DFlashFeature::attention_input : DFlashFeature::stream_mean;
+    mo.dflash_feature = drafter_feature_of(o, tc) == "attention-input" ? DFlashFeature::attention_input : DFlashFeature::stream_mean;
   }
   // a KV pool shared by the slots; auto = min(slots, 4) contexts, each counted at most at the trained positions, and at
   // least one whole context (past the trained positions the max context runs on YaRN), as its least: grown into the
@@ -282,6 +330,7 @@ memory::Demand demand_at(const serve::Options &o, const model::ModelConfig &cfg,
   const auto arch = model::open_arch(cfg);
   model::DeployParams p;
   p.cards = cards, p.context = o.context, p.seqs = o.slots, p.kv_bytes = o.kv == "bf16" ? 2 : 1, p.kv_v4 = o.kv == "int8-v4", p.drafter = !mo.mtp_dir.empty();
+  p.dense_bytes = o.dense_bytes;
   p.kv_shard = mo.kv_split == kernels::QsaKvSplit::tokens ? model::DeployParams::KvShard::tokens : model::DeployParams::KvShard::heads;
   if (mo.moe_tp) {  // the decode floor counts the card that reads the most of every expert: the widest span
     int widest = 0;
@@ -306,9 +355,31 @@ memory::Demand demand_at(const serve::Options &o, const model::ModelConfig &cfg,
   double state_gib = static_cast<double>(mv.state_bytes) / G;
   double runtime_gib = static_cast<double>(mv.scratch_bytes) / G + vision_plan(o, cfg).max_gib() + kTargetUnsized.gib(split);
   if (!mo.mtp_dir.empty()) {
-    if (model::Checkpoint::open(mo.mtp_dir).find(kMtpDraftHeadCodes)) {  // the int2 draft head beside the dense store
+    const auto mck = model::Checkpoint::open(mo.mtp_dir);
+    if (mck.find(kMtpDraftHeadCodes)) {  // the int2 draft head beside the dense store
       const MtpDraftHeadBytes h = mtp_draft_head_bytes(c, cards);
       weights_gib += static_cast<double>(h.codes + h.scales) / G;
+    } else if (mo.mtp_vocab > 0 && mo.mtp_vocab % 64 == 0 && !c.eos.empty()) {
+      const int64_t e0 = *std::min_element(c.eos.begin(), c.eos.end()), s0 = e0 / 64 * 64;
+      if (mo.mtp_vocab <= s0 && s0 + 128 <= c.vocab) {
+        model::DenseSpec sp;
+        sp.name = "lm_head.weight";
+        sp.split = model::DenseSpec::Split::rows;
+        sp.store = mo.dense_bytes == 1 ? model::DenseSpec::Store::i8 : model::DenseSpec::Store::bf16;
+        if (mo.mtp_head_w4) {
+          if (ck.find("lm_head.qweight")) {
+            sp.name = "lm_head.qweight";
+            sp.store = model::DenseSpec::Store::w4;
+            sp.w4_layout = model::DenseSpec::W4Layout::gptq;
+          } else {
+            sp.store = model::DenseSpec::Store::w4r;
+          }
+        }
+        sp.comp = model::Component::lm_head;
+        sp.row_ranges = {{0, mo.mtp_vocab}, {s0, s0 + 128}};
+        sp.key = "mtp.draft_vocab_head";
+        weights_gib += static_cast<double>(std::ranges::max(load::dense_card_bytes(ck, {sp}, cards))) / G;
+      }
     }
     runtime_gib += kMtpUnsized.gib(split);
   }
@@ -321,7 +392,7 @@ memory::Demand demand_at(const serve::Options &o, const model::ModelConfig &cfg,
     // target's pieces)
     if (mo.snap_gib > 0) runtime_gib += static_cast<double>(dv.snap_ring_bytes) / G;
   }
-  if (mo.prefill_dense_onednn > 0)  // the oneDNN route's repack slots at the largest int8 matrix (the PLE kv)
+  if (mo.prefill_dense_onednn > 0 && mo.dense_bytes == 1)  // the oneDNN route's repack slots at the largest int8 matrix (the PLE kv)
     runtime_gib += static_cast<double>(kernels::onednn_dense_scratch_bytes(static_cast<size_t>(c.hc + 1) * c.hidden * c.ple_dim)) / G;
   if (!mo.steering.empty()) {  // the steering bundle's directions on the card, fp16 (steer.cpp)
     size_t values = 0;
@@ -411,10 +482,10 @@ constexpr int kUnevenSplitGatedColumns = 640;
 // combination was never run through the whole-model gates at an uneven table.
 std::optional<std::string> uneven_experts_conflict(const serve::Options &o, const Config &c, const ModelOptions &mo) {
   const std::string first_expert_tensor = layer_experts_prefix(0) + "0.gate_proj.qweight";
-  if (!c.fp8_experts() && native_blob_dir(o.model_dir) && !model::Checkpoint::open(o.model_dir).find(first_expert_tensor))
+  if (!c.w8_experts() && native_blob_dir(o.model_dir) && !model::Checkpoint::open(o.model_dir).find(first_expert_tensor))
     return "the model directory holds its experts packed ahead as two equal halves (native/) and no expert tensors to pack another split from (no " +
            first_expert_tensor + "): set --tp-split even";
-  if (c.fp8_experts()) return "FP8 experts are not gated at an uneven split (their kernels are checked card by card only): set --tp-split even";
+  if (c.w8_experts()) return "FP8 and int8 experts are not gated at an uneven split (their kernels are checked card by card only): set --tp-split even";
   if (c.moe_inter != kUnevenSplitGatedColumns)
     return "an uneven split is gated on experts of " + std::to_string(kUnevenSplitGatedColumns) + " columns, and this checkpoint's have " +
            std::to_string(c.moe_inter) + ": set --tp-split even";
@@ -450,6 +521,7 @@ memory::Demand demand(const serve::Options &o, const model::ModelConfig &cfg, st
 class Backend final : public serve::Backend {
  public:
   Backend(const serve::Options &o, const model::ModelConfig &cfg) : o_(o) {
+    o_.drafter_feature = drafter_feature_of(o_, Config::parse(cfg));
     if (o_.drafter != 0 && !o_.drafter_model.empty()) o_.mtp_depth = 7;  // DFlash drafts its block - 1 (the adapter caps it)
     if (o_.mtp_depth < 1 || o_.mtp_depth > (o_.drafter_model.empty() || o_.drafter == 0 ? StepModelAdapter::kDepth : 7))
       throw serve::OptionError(backend_rule(BackendRule::mtp_depth),
@@ -485,6 +557,10 @@ class Backend final : public serve::Backend {
       std::fprintf(stderr, "server: --hot %lld cut to %lld: that is what the VRAM left after the KV pool, drafter and states holds minus --reserve %.2f GiB "
                            "(more would make the driver evict and page: every step many times slower)\n",
                    static_cast<long long>(ls.hot_asked), static_cast<long long>(ls.hot[0]), o_.reserve_gib);
+    if (o_.dense_bytes == 2)
+      std::fprintf(stderr, "server: dense trunk and lm_head in bf16 (--dense-bytes 2)\n");
+    if (ls.bf16_overrides > 0)
+      std::fprintf(stderr, "server: %d trunk matrices in bf16 (--bf16-tensors %s)\n", ls.bf16_overrides, o_.bf16_tensors.c_str());
     if (ls.onednn_gib > 0)
       std::fprintf(stderr, "server: prefill trunk GEMMs on oneDNN from %d rows per call (--prefill-gemm onednn; %.3f GiB per card of repack slots)\n",
                    mo.prefill_dense_onednn, ls.onednn_gib);
@@ -498,12 +574,17 @@ class Backend final : public serve::Backend {
     }
     serve::log_ranking(m.ranking(), o_.hot_rank);
     std::fprintf(stderr, "server: MoE CPU path %s\n", ls.moe_cpu.c_str());  // --moe-cpu
+    if (m.cards() == 2)  // --wire
+      std::fprintf(stderr, "server: decode card sums: GDN and QSA %s, MoE fp32\n", mo.decode_wire_bf16 ? "bf16" : "fp32");
     std::fprintf(stderr, "server: KV lending %s\n", ls.kv_lend.c_str());  // --kv-lend
     std::fprintf(stderr, "server: expert exchange %s\n", ls.exchange.c_str());  // --expert-exchange
     if (m.has_dflash())  // --drafter-feature
       std::fprintf(stderr, "server: the DFlash drafter reads the target's %s (--drafter-feature %s)\n",
                    o_.drafter_feature == "attention-input" ? "attention inputs (the HC mix)" : "streams' mean", o_.drafter_feature.c_str());
-    const std::string_view pf_moe = m.config().fp8_experts() ? "w8a16 (FP8 experts)" : prefill_moe_of(o_, m.config(), mo.expert_spans);
+    const std::string_view pf_moe = m.config().fp8_experts()    ? "w8a16 (FP8 experts)"
+                                    : !m.config().int8_experts() ? prefill_moe_of(o_, m.config(), mo.expert_spans)
+                                    : o_.w8_expert_act == "int8" ? "w8a8 (int8 experts, --w8-expert-act int8)"
+                                                                 : "w8a16 (int8 experts)";
     std::fprintf(stderr, "server: prompt reads run the experts %.*s (--prefill-moe %s)\n", static_cast<int>(pf_moe.size()), pf_moe.data(),
                  o_.prefill_moe.c_str());
     std::fprintf(stderr, "server: prompt attention on %s, %d rows per launch (--qsa-prefill %s)\n",
@@ -551,6 +632,10 @@ class Backend final : public serve::Backend {
   // four cards: parts of 90 ms with whole-chunk prompt calls (step_model.hpp prefill_long_parts); one / two cards keep
   // 12 ms with the stall budget's calls
   double prefill_part_ms() const override { return model_->cards() == 4 ? 90 : 12; }
+  void drain() override {
+    model_->store_close();
+    model_->drain();
+  }
 
   void start(core::BatchEngine &be, const text::Tokenizer &tok, bool warmup) override {
     Model &m = *model_;
@@ -562,6 +647,7 @@ class Backend final : public serve::Backend {
     m.set_learning(true);
     std::fprintf(stderr, "server: warm-up took %.0f ms (step graphs recorded %d, drafter graphs %d)\n", ms, m.graphs_recorded() - g0, m.mtp_graphs_recorded() - d0);
     serve::log_warm_up_wire_errors(m.wire_errors());
+    prewarm_drafts(false);  // before the longer buckets: every step of 1-4 streams replays these
     // The same graphs at every longer QSA bound bucket, recorded without running, so the first request past 65,536
     // tokens (131,072, ...) does not record them. With --conf-rows the layout set comes between: first the buckets
     // the layouts cover (up to kLayoutBoundMax), then the layouts there, then the longer buckets. The graph VRAM the
@@ -573,11 +659,34 @@ class Backend final : public serve::Backend {
     record_buckets_ahead({buckets.begin(), split});
     if (conf_layouts) record_conf_layouts();
     record_buckets_ahead({split, buckets.end()});
+    prewarm_drafts(true);
     // the VRAM still free now holds copies of cold experts (--expert-cache), down to --expert-cache-keep
     std::fprintf(stderr, "server: expert cache %s\n", m.expert_cache_start().c_str());
   }
 
  private:
+  // The DFlash drafter's pass graphs of 1-4 streams (draft_prewarm_shapes), recorded without running, so that no early
+  // step waits for a recording. They stop at the drafter's graph cap, and where the tighter card would keep less than
+  // first-use recordings need.
+  void prewarm_drafts(bool shallow) {
+    Model &m = *model_;
+    if (!m.has_dflash()) return;
+    constexpr double kFloorGiB = (kGraphRoomMiB + 32) / 1024;
+    const auto t0 = std::chrono::steady_clock::now();
+    const auto shapes = arch::draft_prewarm_shapes(m.slots(), [&](int seqs) { return m.mtp_drafts(seqs) ? 0 : adapter_->draft_depth(seqs); }, shallow);
+    int n = 0;
+    bool floor_hit = false;
+    for (const arch::DraftPassShape &p : shapes) {
+      const double f = serve::vram_free_gib(*loader_, *fab_);
+      floor_hit = f >= 0 && f < kFloorGiB;
+      if (floor_hit) break;
+      n += m.record_draft_pass(p);
+    }
+    std::fprintf(stderr, "server: drafter pass graphs recorded ahead (%s): %d for %zu shapes in %.0f ms%s; VRAM free %.3f GiB\n", shallow ? "shallower steps" : "full depth", n,
+                 shapes.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), floor_hit ? " (stopped at the VRAM floor)" : "",
+                 serve::vram_free_gib(*loader_, *fab_));
+  }
+
   // int8-v4 V centring: the V means from the server's fixed calibration text (serve::calibration_tokens), cut to the
   // context; the ranking of hot experts does not learn from it.
   void calibrate_v_means(const text::Tokenizer &tok) {

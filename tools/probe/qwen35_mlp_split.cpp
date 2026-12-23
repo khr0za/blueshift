@@ -1,4 +1,5 @@
-// xenithium-probe mlp35split: the qwen35 dense MLP with its intermediate columns split unevenly between the two cards,
+// Changed by khr0za.
+// blueshift-probe mlp35split: the qwen35 dense MLP with its intermediate columns split unevenly between the two cards,
 // on real weights, against a host reference over the UNSPLIT matrices.
 // The layers' gate | up and down are loaded twice through DenseStore, cut by the table --tp-split A:B gives (whole
 // 128-column groups nearest the weights) and by the equal split, and run by one Mlp each. Per layer:
@@ -13,7 +14,7 @@
 //              refuse it, in decode and in a many-row call.
 //   served route (reported, no bound: the reference is W4A16) gate | up + swiglu as W4A8 on oneDNN at each table: how
 //              many h elements differ between the tables.
-// xenithium-probe mlp35split --model DIR --tp-split A:B [--layers 0,3] [--rows N] [--pf-chunk M] [--threads T]
+// blueshift-probe mlp35split --model DIR --tp-split A:B [--layers 0,3] [--rows N] [--pf-chunk M] [--threads T]
 #include <algorithm>
 #include <cmath>
 #include <cstdio>

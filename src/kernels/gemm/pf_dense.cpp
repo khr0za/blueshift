@@ -1,3 +1,4 @@
+// Changed by khr0za.
 #include "xenithium/kernels/gemm/pf_dense.hpp"
 
 #include <sycl/ext/intel/esimd.hpp>
@@ -11,6 +12,7 @@
 #include <type_traits>
 
 #include "xenithium/kernels/gemm/onednn_pf.hpp"
+#include "xenithium/kernels/gemm/w8g32.hpp"
 
 #include "xenithium/kernels/tile/dpas_int8.hpp"
 #include "xenithium/kernels/tile/row_quant.hpp"
@@ -19,6 +21,12 @@
 #include "xenithium/util/env.hpp"
 
 namespace xenithium::kernels {
+
+template <int MB, int NT, int EPI>
+class PfPipeA8;
+template <int NT>
+class PfPipeA8Slices;
+
 namespace {
 
 namespace esimd = sycl::ext::intel::esimd;
@@ -30,7 +38,9 @@ constexpr int kCall = kDenseCallElems;  // 256 bf16 elements of one DPAS call's 
 constexpr int kW = 16;  // columns per tile
 constexpr int kGroup = 128;
 
-enum Epi { kStore = 0, kSplit = 1 };
+namespace xesimd = sycl::ext::intel::experimental::esimd;
+
+enum Epi { kStore = 0, kSplit = 1, kAdd = 2 };  // kAdd: PfOut::gate, the per-group W8A8 bodies only
 
 struct Args {
   const void *w = nullptr;
@@ -41,6 +51,7 @@ struct Args {
   float *f32 = nullptr;
   bf16 *b16 = nullptr;
   int ld = 0;
+  const float *gate = nullptr;  // [m] (kAdd)
   int ks = 1;
   size_t part_stride = 0;
   // W8A8: the quantised activations [m][k] int8 (row stride k) and their group-major [gpr][lds] scales
@@ -350,6 +361,56 @@ inline esimd::simd<uint16_t, kOp8 / 2> to_s8_operand(esimd::simd<uint16_t, kOp8 
   return out;
 }
 
+// The kAdd epilogue: y[row][c] = fma(sum x scale[c], gate[row], y[row][c]) for TW tiles of an item's NT, from its tile t
+// (matrix tile tt) on. The product with the scale is the store epilogue's; the fma is explicit because the plain expression
+// lets the build's fast floating point group the three factors in another way. RB rows of y load before the first is
+// stored, so their latencies overlap (RB x TW <= 16 GRFs of y beside at most 64 of sums).
+template <int MB, int NT, int TW>
+inline void add_a8_rows(const Args &a, int m0, int t, int tt, esimd::simd<float, MB> &gates, esimd::simd<float, NT * MB * kW> &acc) SYCL_ESIMD_FUNCTION {
+  constexpr int W = TW * kW, RB = TW == 4 ? 4 : 8;
+  const esimd::simd<float, W> s = esimd::block_load<float, W>(a.scale + tt * kW);
+#pragma unroll
+  for (int r0 = 0; r0 < MB; r0 += RB) {
+    if (m0 + r0 >= a.m) break;
+    float *out = a.f32 + static_cast<size_t>(m0 + r0) * a.ld + static_cast<size_t>(tt) * kW;
+    esimd::simd<float, RB * W> y(0.f);
+#pragma unroll
+    for (int r = 0; r < RB; ++r)
+      if (m0 + r0 + r < a.m) y.template select<W, 1>(r * W) = esimd::block_load<float, W>(out + static_cast<size_t>(r) * a.ld);
+#pragma unroll
+    for (int r = 0; r < RB; ++r) {
+      if (m0 + r0 + r >= a.m) break;
+      esimd::simd<float, W> v(0.f);
+#pragma unroll
+      for (int u = 0; u < TW; ++u) v.template select<kW, 1>(u * kW) = acc.template select<kW, 1>(((t + u) * MB + r0 + r) * kW);
+      v *= s;
+      const esimd::simd<float, W> gv(static_cast<float>(gates[r0 + r]));
+      const esimd::simd<float, W> yv = y.template select<W, 1>(r * W);
+      const esimd::simd<float, W> sum = xesimd::fma(v, gv, yv);
+      sum.copy_to(out + static_cast<size_t>(r) * a.ld);
+    }
+  }
+}
+
+template <int MB, int NT>
+inline void add_a8_tiles(const Args &a, int m0, int cb, esimd::simd<float, NT * MB * kW> &acc) SYCL_ESIMD_FUNCTION {
+  esimd::simd<float, MB> gates(0.f);
+  if (m0 + MB <= a.m) {
+    gates = esimd::block_load<float, MB>(a.gate + m0);
+  } else {  // the last row block: no read past the caller's m gates
+#pragma unroll
+    for (int r = 0; r < MB; ++r)
+      if (m0 + r < a.m) gates.template select<1, 1>(r) = esimd::block_load<float, 1>(a.gate + m0 + r);
+  }
+  if ((cb + 1) * NT <= a.tiles) {
+    add_a8_rows<MB, NT, NT>(a, m0, 0, cb * NT, gates, acc);
+  } else {
+#pragma unroll
+    for (int t = 0; t < NT; ++t)
+      if (cb * NT + t < a.tiles) add_a8_rows<MB, NT, 1>(a, m0, t, cb * NT + t, gates, acc);
+  }
+}
+
 // SLM body, j-outer / tile-inner: per 32-k operand the row block's A is loaded once and multiplied into NT
 // tiles' int32 accumulators; the group's fold into the fp32 sums reads the row block's 16 scales as one block
 // load from the group-major table. NT <= 2: the int32 + fp32 accumulators of 4 tiles x 16 rows fill the GRF.
@@ -427,6 +488,10 @@ inline void slm_body_a8(const Args &a, int gid, int lid) SYCL_ESIMD_FUNCTION {
     }
   }
   if (m0 >= a.m) return;
+  if constexpr (EPI == kAdd) {
+    add_a8_tiles<MB, NT>(a, m0, cb, acc);
+    return;
+  }
 #pragma unroll
   for (int t = 0; t < NT; ++t) {
     const int tt = tile_of(t);
@@ -465,6 +530,196 @@ sycl::event launch_a8(sycl::queue &q, const Args &A) {
     cgh.parallel_for<PfKernA8<MB, NT, EPI>>(sycl::nd_range<1>(wgs * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
       esimd::slm_init<2 * NT * kOps8 * kOp8>();
       slm_body_a8<MB, NT, EPI>(a, static_cast<int>(it.get_group(0)), static_cast<int>(it.get_local_id(0)));
+    });
+  });
+}
+
+// Reorder two stored 16-k bf16 VNNI weight blocks (512 B) into one 32-k s8 DPAS B operand via dword packing.
+inline esimd::simd<uint16_t, kOp8 / 2> to_s8_operand_dw(esimd::simd<uint16_t, kOp8 / 2> raw) SYCL_ESIMD_FUNCTION {
+  esimd::simd<uint32_t, kOp8 / 4> out;
+#pragma unroll
+  for (int k4 = 0; k4 < 8; ++k4) {
+    const esimd::simd<uint32_t, 16> lo = raw.template select<16, 1>(2 * k4 * 16);
+    const esimd::simd<uint32_t, 16> hi = raw.template select<16, 1>((2 * k4 + 1) * 16);
+    out.template select<16, 1>(k4 * 16) = lo | (hi << 16);
+  }
+  return out.template bit_cast_view<uint16_t>();
+}
+
+// Coalesced epilogue for group-128 W8A8 SLM bodies: writes NT x 16 contiguous columns per row when all NT tiles exist.
+// Applies the exact same per-tile fp32 scale multiply and bf16 conversion as slm_body_a8 (bit-identical).
+template <int MB, int NT, int EPI>
+inline void store_a8_tiles(const Args &a, int m0, int cb, [[maybe_unused]] int part, esimd::simd<float, NT * MB * kW> &acc) SYCL_ESIMD_FUNCTION {
+  if (NT == 1 || (cb + 1) * NT > a.tiles) {
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      const int tt = cb * NT + t;
+      if (tt >= a.tiles) continue;
+      [[maybe_unused]] esimd::simd<float, kW> s(1.f);
+      if constexpr (EPI == kStore) s = esimd::block_load<float, kW>(a.scale + tt * kW);
+#pragma unroll
+      for (int r = 0; r < MB; ++r) {
+        const int row = m0 + r;
+        if (row >= a.m) break;
+        esimd::simd<float, kW> v = acc.template select<kW, 1>((t * MB + r) * kW);
+        const size_t at = static_cast<size_t>(row) * a.ld + static_cast<size_t>(tt) * kW;
+        if constexpr (EPI == kSplit) {
+          v.copy_to(a.f32 + part * a.part_stride + at);
+        } else {
+          v *= s;
+          if (a.f32) v.copy_to(a.f32 + at);
+          if (a.b16) {
+            const esimd::simd<bf16, kW> vb = v;
+            vb.copy_to(a.b16 + at);
+          }
+        }
+      }
+    }
+    return;
+  }
+  [[maybe_unused]] esimd::simd<float, kW> s[NT];
+  if constexpr (EPI == kStore) {
+#pragma unroll
+    for (int t = 0; t < NT; ++t) s[t] = esimd::block_load<float, kW>(a.scale + (cb * NT + t) * kW);
+  }
+#pragma unroll
+  for (int r = 0; r < MB; ++r) {
+    const int row = m0 + r;
+    if (row >= a.m) break;
+    esimd::simd<float, NT * kW> v;
+#pragma unroll
+    for (int t = 0; t < NT; ++t) {
+      esimd::simd<float, kW> vt = acc.template select<kW, 1>((t * MB + r) * kW);
+      if constexpr (EPI == kStore) vt *= s[t];
+      v.template select<kW, 1>(t * kW) = vt;
+    }
+    const size_t at = static_cast<size_t>(row) * a.ld + static_cast<size_t>(cb * NT) * kW;
+    if constexpr (EPI == kSplit) {
+      v.copy_to(a.f32 + part * a.part_stride + at);
+    } else {
+      if (a.f32) v.copy_to(a.f32 + at);
+      if (a.b16) {
+        const esimd::simd<bf16, NT * kW> vb = v;
+        vb.copy_to(a.b16 + at);
+      }
+    }
+  }
+}
+
+// Pipelined double-buffered group-128 W8A8 SLM body (NT = 4 or 2 tiles, MB = 16 rows, full 128-k groups):
+// Holds fp32 acc for all NT tiles (64 GRFs at NT=4) and reuses a single 16-GRF int32 accumulator tile-by-tile
+// inside each 128-k group, keeping peak live vector footprint at 104 GRFs (matching 0-spill slm_pipe_a8r<4,1,1>).
+// Overlaps next-group weight L1/L2 prefetch (0 GRFs) and 1-operand-ahead 2D A loads across j and group boundaries,
+// folds each tile's exact int32 sum into acc in ascending group order (100% bit-identical to slm_body_a8).
+template <int MB, int NT, int EPI>
+inline void slm_pipe_a8(const Args &a, int gid, int lid) SYCL_ESIMD_FUNCTION {
+  static_assert(MB == 16 && (NT == 2 || NT == 4), "slm_pipe_a8: MB=16 and NT in {2, 4}");
+  constexpr int kOpA = MB * 8;                    // u32 of one operand's A block (16 rows x 32 int8)
+  constexpr int kBufB = NT * kOps8 * kOp8;        // bytes of one group's s8 operands (16 KiB at NT=4, 8 KiB at NT=2)
+  constexpr int kBB = kDenseCalls * kCall;        // int8 bytes per (group, tile) block
+  constexpr auto kPfp = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>,
+                                          esimd::cache_hint_L2<esimd::cache_hint::cached>};
+  const int rgs = (a.m + kWg * MB - 1) / (kWg * MB);
+  const int part = gid % a.ks, rest = gid / a.ks;
+  int rb, cb;
+  wg_blocks<NT>(a, rest, rgs, rb, cb);
+  const int m0 = (rb * kWg + lid) * MB;
+  const int g_begin = part * a.full / a.ks, g_end = (part + 1) * a.full / a.ks, G = g_end - g_begin;
+  if (G <= 0) return;
+  const int live_t = a.tiles - cb * NT < NT ? a.tiles - cb * NT : NT;
+  const uint32_t *a32 = reinterpret_cast<const uint32_t *>(a.aq);
+  const unsigned sw = static_cast<unsigned>(a.full * kGroup - 1), sh = static_cast<unsigned>(a.m - 1);
+  const uint8_t *wb = static_cast<const uint8_t *>(a.w);
+
+  // NT <= 4 -> NT * kOps8 <= 16 == kWg, so each item stages at most one 512 B operand per group.
+  const bool stage_ok = lid < NT * kOps8 && cb * NT + lid / kOps8 < a.tiles;
+  const int stage_tile = cb * NT + lid / kOps8;
+  const int stage_op = lid % kOps8;
+  auto wsrc = [&](int g) SYCL_ESIMD_FUNCTION -> const uint8_t * {
+    return wb + (static_cast<size_t>(g) * a.tiles + stage_tile) * kBB + static_cast<size_t>(stage_op) * kOp8;
+  };
+  auto stage = [&](int g, int buf) SYCL_ESIMD_FUNCTION {
+    const esimd::simd<uint16_t, kOp8 / 2> raw =
+        esimd::block_load<uint16_t, kOp8 / 2>(reinterpret_cast<const uint16_t *>(wsrc(g)));
+    esimd::slm_block_store<uint16_t, kOp8 / 2>(static_cast<uint32_t>(buf * kBufB + lid * kOp8), to_s8_operand_dw(raw));
+  };
+  auto load_a = [&](int g, int j) SYCL_ESIMD_FUNCTION {
+    return esimd::load_2d<uint32_t, 8, MB, 1>(a32, sw, sh, sw, (g * kOps8 + j) * 8, m0);
+  };
+  auto operand_at = [&](int buf, int t, int j) SYCL_ESIMD_FUNCTION {
+    return esimd::slm_block_load<int8_t, kOp8>(static_cast<uint32_t>(buf * kBufB + (t * kOps8 + j) * kOp8));
+  };
+
+  esimd::simd<float, NT * MB * kW> acc(0.f);
+  if (stage_ok) stage(g_begin, 0);
+  const bool rows = m0 < a.m;
+  esimd::simd<uint32_t, kOpA> a_next;
+  if (rows) a_next = load_a(g_begin, 0);
+
+  for (int gi = 0; gi < G; ++gi) {
+    const int g = g_begin + gi, buf = gi & 1;
+    const bool has_next = gi + 1 < G;
+    esimd::barrier();
+    if (has_next && stage_ok) {
+      const uint8_t *nx = wsrc(g + 1);
+      esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(nx), kPfp);
+      esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(nx + 256), kPfp);
+    }
+    if (rows) {
+#pragma unroll
+      for (int t = 0; t < NT; ++t) {
+        if (t < live_t) {
+          esimd::simd<int32_t, MB * kW> ai(0);
+#pragma unroll
+          for (int j = 0; j < kOps8; ++j) {
+            esimd::simd<uint32_t, kOpA> au = a_next;
+            if (j + 1 < kOps8) {
+              a_next = load_a(g, j + 1);
+            } else {
+              if (t + 1 < live_t) a_next = load_a(g, 0);
+              else if (has_next) a_next = load_a(g + 1, 0);
+            }
+            const esimd::simd<int8_t, kOp8> b = operand_at(buf, t, j);
+            esimd::simd<int8_t, MB * 32> av = au.template bit_cast_view<int8_t>();
+#pragma unroll
+            for (int rr = 0; rr < MB / 8; ++rr) {
+              auto cv = ai.template select<128, 1>(rr * 128);
+              const esimd::simd<int32_t, 128> c = cv;
+              const esimd::simd<int8_t, 256> ar = av.template select<256, 1>(rr * 256);
+              cv = dpas::accumulate<8>(c, b, ar);
+            }
+          }
+          const esimd::simd<float, MB> sg = esimd::block_load<float, MB>(a.as + static_cast<size_t>(g) * a.lds + m0);
+#pragma unroll
+          for (int r = 0; r < MB; ++r) {
+            const float sv = sg[r];
+            const esimd::simd<int32_t, kW> fi = ai.template select<kW, 1>(r * kW);
+            const esimd::simd<float, kW> f = fi;  // exact
+            auto cv = acc.template select<kW, 1>((t * MB + r) * kW);
+            cv = esimd::simd<float, kW>(cv) + f * sv;
+          }
+        }
+      }
+    }
+    if (has_next && stage_ok) stage(g + 1, buf ^ 1);
+  }
+  if (!rows) return;
+  if constexpr (EPI == kAdd) {
+    add_a8_tiles<MB, NT>(a, m0, cb, acc);
+  } else {
+    store_a8_tiles<MB, NT, EPI>(a, m0, cb, part, acc);
+  }
+}
+
+template <int MB, int NT, int EPI>
+sycl::event launch_pipe_a8(sycl::queue &q, const Args &A) {
+  static_assert(MB == 16 && (NT == 2 || NT == 4), "pf_dense pipelined group-128 tile shape");
+  const size_t wgs = slm_wgs<MB, NT, DenseKind::i8, EPI>(A);
+  const Args a = A;
+  return q.submit([&](sycl::handler &cgh) {
+    cgh.parallel_for<PfPipeA8<MB, NT, EPI>>(sycl::nd_range<1>(wgs * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+      esimd::slm_init<2 * NT * kOps8 * kOp8>();
+      slm_pipe_a8<MB, NT, EPI>(a, static_cast<int>(it.get_group(0)), static_cast<int>(it.get_local_id(0)));
     });
   });
 }
@@ -538,6 +793,10 @@ inline void direct_body_a8(const Args &a, int gid) SYCL_ESIMD_FUNCTION {
       cv = esimd::simd<float, kW>(cv) + f * s;
     }
   }
+  if constexpr (EPI == kAdd) {
+    add_a8_tiles<MB, 1>(a, m0, tt, acc);
+    return;
+  }
   esimd::simd<float, kW> s(1.f);
   if constexpr (EPI == kStore) s = esimd::block_load<float, kW>(a.scale + tt * kW);
 #pragma unroll
@@ -566,16 +825,6 @@ inline void direct_body_a8(const Args &a, int gid) SYCL_ESIMD_FUNCTION {
 // x 16 + lane) << 16: the same bytes, no strided writes). KB 128-k groups are staged per barrier. Integer sums are exact,
 // so every body and shape gives the same bits: out = float(sum) x a_scale[row] x w_scale[col] (row block's scales by one
 // block load). No split-K (the store epilogue only).
-inline esimd::simd<uint16_t, kOp8 / 2> to_s8_operand_dw(esimd::simd<uint16_t, kOp8 / 2> raw) SYCL_ESIMD_FUNCTION {
-  esimd::simd<uint32_t, kOp8 / 4> out;
-#pragma unroll
-  for (int k4 = 0; k4 < 8; ++k4) {
-    const esimd::simd<uint32_t, 16> lo = raw.template select<16, 1>(2 * k4 * 16);
-    const esimd::simd<uint32_t, 16> hi = raw.template select<16, 1>((2 * k4 + 1) * 16);
-    out.template select<16, 1>(k4 * 16) = lo | (hi << 16);
-  }
-  return out.template bit_cast_view<uint16_t>();
-}
 
 template <int MB, int NT>
 inline void store_a8r(const Args &a, int m0, int tt, int t, esimd::simd<int32_t, NT * MB * kW> &ai, esimd::simd<float, MB> sr) SYCL_ESIMD_FUNCTION {
@@ -1086,7 +1335,6 @@ sycl::event launch_a8_quant_row(sycl::queue &q, const bf16 *a, int lda, int m, i
 // `gid`: the work-item's (tile, part) index; items past tiles * ks return (no barrier here).
 template <int MB, DenseKind KIND, int EPI>
 inline void direct_body(const Args &a, int gid) SYCL_ESIMD_FUNCTION {
-  using Raw = std::conditional_t<KIND == DenseKind::i8, int8_t, bf16>;
   constexpr int kEB = KIND == DenseKind::i8 ? 1 : 2;
   constexpr int kBB = kDenseCalls * kCall * kEB;
   constexpr int kCB = kCall * kEB;
@@ -1098,27 +1346,31 @@ inline void direct_body(const Args &a, int gid) SYCL_ESIMD_FUNCTION {
   const unsigned sw = static_cast<unsigned>(a.lda * 2 - 1), sh = static_cast<unsigned>(a.m - 1);
   const uint8_t *wb = static_cast<const uint8_t *>(a.w);
   esimd::simd<float, MB * kW> acc(0.f);
-  auto load = [&](int g, esimd::simd<Raw, kDenseCalls * kCall> &r) SYCL_ESIMD_FUNCTION {
-    const bool is_tail = g >= a.full;
-    const int calls = is_tail ? a.tail : kDenseCalls;
-    const uint8_t *src = is_tail ? wb + static_cast<size_t>(a.full) * a.tiles * kBB + static_cast<size_t>(tt) * a.tail * kCB
-                                 : wb + (static_cast<size_t>(g) * a.tiles + tt) * kBB;
-#pragma unroll
-    for (int j = 0; j < kDenseCalls; ++j)
-      if (j < calls) r.template select<kCall, 1>(j * kCall) = esimd::block_load<Raw, kCall>(reinterpret_cast<const Raw *>(src + static_cast<size_t>(j) * kCB));
+  constexpr auto pfp = esimd::properties{esimd::cache_hint_L1<esimd::cache_hint::cached>, esimd::cache_hint_L2<esimd::cache_hint::cached>};
+  auto group_ptr = [&](int g) SYCL_ESIMD_FUNCTION -> const uint8_t * {
+    return g >= a.full ? wb + static_cast<size_t>(a.full) * a.tiles * kBB + static_cast<size_t>(tt) * a.tail * kCB
+                       : wb + (static_cast<size_t>(g) * a.tiles + tt) * kBB;
   };
-  auto compute = [&](int g, esimd::simd<Raw, kDenseCalls * kCall> &r) SYCL_ESIMD_FUNCTION {
+  for (int g = g_begin; g < g_end; ++g) {
+    if (g + 1 < g_end) {
+      const int ncalls = (g + 1 >= a.full) ? a.tail : kDenseCalls;
+      const uint8_t *nsrc = group_ptr(g + 1);
+      const int nlines = (ncalls * kCB) / 256;
+      for (int c = 0; c < nlines; ++c) esimd::prefetch<uint32_t, 64>(reinterpret_cast<const uint32_t *>(nsrc + static_cast<size_t>(c) * 256), pfp);
+    }
     const int calls = g >= a.full ? a.tail : kDenseCalls;
+    const uint8_t *src = group_ptr(g);
     for (int j = 0; j < calls; ++j) {
       const int k0 = g * kGroup + j * 16;
       esimd::simd<uint16_t, MB * 16> au = esimd::load_2d<uint16_t, 16, MB>(a16, sw, sh, sw, k0, 0);
       esimd::simd<bf16, MB * 16> av = au.template bit_cast_view<bf16>();
       esimd::simd<bf16, kCall> b;
       if constexpr (KIND == DenseKind::i8) {
-        const esimd::simd<float, kCall> f = r.template select<kCall, 1>(j * kCall);  // exact
+        const esimd::simd<int8_t, kCall> raw = esimd::block_load<int8_t, kCall>(reinterpret_cast<const int8_t *>(src + static_cast<size_t>(j) * kCB));
+        const esimd::simd<float, kCall> f = raw;  // exact
         b = f;  // exact (|q| <= 127)
       } else {
-        b = r.template select<kCall, 1>(j * kCall);
+        b = esimd::block_load<bf16, kCall>(reinterpret_cast<const bf16 *>(src + static_cast<size_t>(j) * kCB));
       }
 #pragma unroll
       for (int rr = 0; rr < MB / 8; ++rr) {
@@ -1128,15 +1380,6 @@ inline void direct_body(const Args &a, int gid) SYCL_ESIMD_FUNCTION {
         cv = xmx::dpas<8, 8, float, float, bf16, bf16>(c, b, ar);
       }
     }
-  };
-  esimd::simd<Raw, kDenseCalls * kCall> r0, r1;
-  if (g_begin < g_end) load(g_begin, r0);
-  for (int g = g_begin; g < g_end; g += 2) {
-    if (g + 1 < g_end) load(g + 1, r1);
-    compute(g, r0);
-    if (g + 1 >= g_end) break;
-    if (g + 2 < g_end) load(g + 2, r0);
-    compute(g + 1, r1);
   }
   esimd::simd<float, kW> s(1.f);
   if constexpr (KIND == DenseKind::i8 && EPI == kStore) s = esimd::block_load<float, kW>(a.scale + tt * kW);
@@ -1209,6 +1452,7 @@ bool rows_outweigh_weights(int m, const DenseWeights &w, bool a_int8) {
 
 Args base(int m, const DenseWeights &w, const bf16 *a, int lda, const PfA8 *a8 = nullptr) {
   if (!w.valid()) throw std::invalid_argument("pf_dense: invalid weights");
+  if (w.kind == DenseKind::i8g32) throw std::invalid_argument("pf_dense: i8g32 weights run in pf_dense only");
   if (m < 1 || lda < w.k || lda % 8 != 0) throw std::invalid_argument("pf_dense: bad m / lda");
   Args A;
   A.w = w.w;
@@ -1224,7 +1468,6 @@ Args base(int m, const DenseWeights &w, const bf16 *a, int lda, const PfA8 *a8 =
   if (a8 && w.kind == DenseKind::i8) {  // W8A8 (bf16 weights keep the bf16 path)
     if (w.k % 32) throw std::invalid_argument("pf_dense: W8A8 needs k % 32 == 0");
     if (!a8->q || !a8->s) throw std::invalid_argument("pf_dense: W8A8 scratch");
-    if (a8->ready && !a8->row) throw std::invalid_argument("pf_dense: quantised activations given per row only (PfA8::ready)");
     A.a8_ready = a8->ready;
     A.aq = a8->q;
     A.as = a8->s;
@@ -1274,6 +1517,30 @@ int choose(const Args &A, int nt, bool a8 = false) {
   return nt;
 }
 
+// W8A8: 4 or 2 tiles per work-group by whole waves of work-groups (128 resident per B70 at 128 GRF: a8r_wave_wgs). A
+// 4-tile work-group counts as 1.6 2-tile ones, so 4 tiles where 8 x waves(4) < 5 x waves(2).
+// copies: the launch holds this many calls of A's shape (pf_dense_slices).
+bool four_tiles_a8(sycl::queue &q, const Args &A, int copies = 1) {
+  const int rgs = (A.m + kWg * 16 - 1) / (kWg * 16) * copies;
+  const long wave = a8r_wave_wgs(q);
+  auto waves = [&](int t) { return (static_cast<long>((A.tiles + t - 1) / t) * rgs + wave - 1) / wave; };
+  return 8 * waves(4) < 5 * waves(2);
+}
+
+// The per-group W8A8 bodies; c = choose's pick for nt.
+template <int MB, int EPI>
+sycl::event dispatch_a8(sycl::queue &q, const Args &A, int c, int nt) {
+  if (c == -16) return launch_direct_a8<EPI>(q, A);
+  // Auto tiles: 4 only where they save waves. kPfMinWgs alone gave 1,024 rows x 1,024 columns 64 4-tile work-groups,
+  // half of a B70's thread slots; 128 2-tile ones fill them. The 1.6 is the per-row body's: not measured on this one,
+  // which loads A once per tile at either count (so its 4-tile work-group should cost more).
+  const bool two = nt == 0 && A.ks == 1 && !four_tiles_a8(q, A);
+  if (A.tail == 0 && c == 4 && !two) return launch_pipe_a8<MB, 4, EPI>(q, A);
+  if (A.tail == 0 && c >= 2) return launch_pipe_a8<MB, 2, EPI>(q, A);
+  if (c >= 2) return launch_a8<MB, 2, EPI>(q, A);
+  return launch_a8<MB, 1, EPI>(q, A);
+}
+
 template <int MB, int EPI>
 sycl::event dispatch(sycl::queue &q, const Args &A, DenseKind kind, int nt = 0) {
   static_assert(MB == 16, "the SLM path runs 16-row blocks");
@@ -1292,12 +1559,7 @@ sycl::event dispatch(sycl::queue &q, const Args &A, DenseKind kind, int nt = 0) 
         if (ks >= 2 && items < kPfDirectItems) return launch_direct_a8r_ks(q, A, ks);
       }
       if (nt == 0) {
-        // 4 tiles x 1 group per barrier or 2 tiles x 2, by whole waves of work-groups (128 resident per B70 at 128 GRF:
-        // a8r_wave_wgs): a 4-tile work-group counts as 1.6 2-tile ones, so 4 tiles where 8 x waves(4) < 5 x waves(2).
-        const int rgs = (A.m + kWg * MB - 1) / (kWg * MB);
-        const long wave = a8r_wave_wgs(q);
-        auto waves = [&](int t) { return (static_cast<long>((A.tiles + t - 1) / t) * rgs + wave - 1) / wave; };
-        const bool four = 8 * waves(4) < 5 * waves(2);
+        const bool four = four_tiles_a8(q, A);  // 4 tiles x 1 group per barrier or 2 tiles x 2
         if (A.tail == 0) return launch_pipe_a8r_tiles(q, A, four ? 4 : 2);  // whole groups: the pipelined body (same bits)
         return four ? launch_a8r<MB, 4, 1>(q, A) : launch_a8r<MB, 2, 2>(q, A);
       }
@@ -1306,11 +1568,7 @@ sycl::event dispatch(sycl::queue &q, const Args &A, DenseKind kind, int nt = 0) 
       return launch_a8r<MB, 1, 1>(q, A);
     }
   }
-  if (a8) {  // the W8A8 SLM body holds 2 tiles at most: 4 runs as 2 (bit-identical either way)
-    if (c == -16) return launch_direct_a8<EPI>(q, A);
-    if (c >= 2) return launch_a8<MB, 2, EPI>(q, A);
-    return launch_a8<MB, 1, EPI>(q, A);
-  }
+  if (a8) return dispatch_a8<MB, EPI>(q, A, c, nt);
   if constexpr (EPI == kSplit) {
     // a split-K call of int8 weights in one or two row groups (<= 512 rows, full 128-k groups), auto tiles: the
     // pipelined body with 1 / 2 tiles (the same bits; measured faster than slm_body at 8-512 rows, slower above)
@@ -1552,7 +1810,66 @@ sycl::event run_one(sycl::queue &q, const Args &A, DenseKind kind, int nt = 0) {
   return dispatch<16, EPI>(q, A, kind, nt);
 }
 
+// pf_dense_slices: the slices' work-groups side by side, each on the pipelined body with its slice's weights and rows.
+// A = slice 0 with the scale stride of all rows.
+template <int NT>
+sycl::event launch_pipe_a8_slices(sycl::queue &q, const Args &A, const std::array<DenseWeights, kPfSlices> &ws) {
+  static_assert(kPfSlices == 4, "the kernel selects one of 4 weight pointers");
+  const int per = static_cast<int>(slm_wgs<16, NT, DenseKind::i8, kStore>(A));
+  const Args a = A;
+  const void *w0 = ws[0].w, *w1 = ws[1].w, *w2 = ws[2].w, *w3 = ws[3].w;
+  const float *c0 = ws[0].scale, *c1 = ws[1].scale, *c2 = ws[2].scale, *c3 = ws[3].scale;
+  return q.submit([&](sycl::handler &cgh) {
+    cgh.parallel_for<PfPipeA8Slices<NT>>(sycl::nd_range<1>(static_cast<size_t>(kPfSlices * per) * kWg, kWg), [=](sycl::nd_item<1> it) SYCL_ESIMD_KERNEL {
+      esimd::slm_init<2 * NT * kOps8 * kOp8>();
+      const int g = static_cast<int>(it.get_group(0)), s = g / per;
+      const size_t r0 = static_cast<size_t>(s) * static_cast<size_t>(a.m);
+      Args b = a;
+      b.w = s < 2 ? (s == 0 ? w0 : w1) : (s == 2 ? w2 : w3);
+      b.scale = s < 2 ? (s == 0 ? c0 : c1) : (s == 2 ? c2 : c3);
+      b.aq = a.aq + r0 * static_cast<size_t>(a.full * kGroup);
+      b.as = a.as + r0;
+      b.f32 = a.f32 + r0 * static_cast<size_t>(a.ld);
+      slm_pipe_a8<16, NT, kStore>(b, g - s * per, static_cast<int>(it.get_local_id(0)));
+    });
+  });
+}
+
+// PfOut::gate: the call adds to its output. Refused where no body carries it, before anything runs.
+bool adds(Args &A, const PfOut &out) {
+  if (!out.gate) return false;
+  if (!A.aq || A.row || !A.f32 || A.b16) throw std::invalid_argument("pf_dense: PfOut::gate needs W8A8 with group scales and an fp32 output only");
+  A.gate = out.gate;
+  return true;
+}
+
 }  // namespace
+
+sycl::event pf_dense_slices(sycl::queue &q, int m, const std::array<DenseWeights, kPfSlices> &ws, const bf16 *a, int lda,
+                            const PfOut &out, const PfA8 &a8) {
+  const DenseWeights &w = ws[0];
+  const int ld = out.ld > 0 ? out.ld : w.n;
+  if (m < 1 || !out.f32 || out.b16 || out.gate || ld < w.n) throw std::invalid_argument("pf_dense_slices: rows / output");
+  bool one = m > kPfDirectRows && m % 16 == 0 && w.k % kGroup == 0 && !a8.row && !a8.ready;
+  for (const DenseWeights &v : ws) {
+    if (!v.valid() || v.n != w.n || v.k != w.k) throw std::invalid_argument("pf_dense_slices: the slices differ in shape");
+    one = one && v.kind == DenseKind::i8;
+  }
+  if (!one) {
+    sycl::event done;
+    for (int s = 0; s < kPfSlices; ++s) {
+      const size_t r0 = static_cast<size_t>(s) * static_cast<size_t>(m);
+      done = pf_dense(q, m, ws[static_cast<size_t>(s)], a + r0 * lda, lda, PfOut{out.f32 + r0 * ld, nullptr, ld}, &a8);
+    }
+    return done;
+  }
+  Args A = base(m, w, a, lda, &a8);
+  A.f32 = out.f32;
+  A.ld = ld;
+  A.lds = pf_a8_ld(kPfSlices * m);  // one quantiser call over the rows of all slices
+  launch_a8_quant(q, a, lda, kPfSlices * m, w.k, a8.q, a8.s);
+  return four_tiles_a8(q, A, kPfSlices) ? launch_pipe_a8_slices<4>(q, A, ws) : launch_pipe_a8_slices<2>(q, A, ws);
+}
 
 sycl::event pf_a8_quantize(sycl::queue &q, int m, const bf16 *a, int lda, int k, const PfA8 &a8) {
   if (m < 1 || k < 32 || k % 32 || lda < k || !a || !a8.q || !a8.s) throw std::invalid_argument("pf_a8_quantize: rows / k / buffers");
@@ -1560,13 +1877,15 @@ sycl::event pf_a8_quantize(sycl::queue &q, int m, const bf16 *a, int lda, int k,
 }
 
 sycl::event pf_dense(sycl::queue &q, int m, const DenseWeights &w, const bf16 *a, int lda, const PfOut &out, const PfA8 *a8) {
+  if (w.kind == DenseKind::i8g32) return w8g32_pf(q, m, w, a, lda, out, a8);
   Args A = base(m, w, a, lda, a8);
   A.f32 = out.f32;
   A.b16 = out.b16;
   A.ld = out.ld > 0 ? out.ld : w.n;
   if (A.ld < w.n) throw std::invalid_argument("pf_dense: ld < n");
+  const bool add = adds(A, out);
   if (A.aq) quant_a8(q, A);
-  return run_one<kStore>(q, A, w.kind);
+  return add ? dispatch_a8<16, kAdd>(q, A, choose(A, 0, true), 0) : run_one<kStore>(q, A, w.kind);
 }
 
 void pf_dense_set_onednn(int min_m) {
@@ -1587,12 +1906,14 @@ sycl::event pf_dense_tiles(sycl::queue &q, int m, const DenseWeights &w, const b
   A.b16 = out.b16;
   A.ld = out.ld > 0 ? out.ld : w.n;
   if (A.ld < w.n) throw std::invalid_argument("pf_dense: ld < n");
+  const bool add = adds(A, out);
   if (A.aq) quant_a8(q, A);
-  return dispatch<16, kStore>(q, A, w.kind, nt);
+  return add ? dispatch_a8<16, kAdd>(q, A, choose(A, nt, true), nt) : dispatch<16, kStore>(q, A, w.kind, nt);
 }
 
 bool pf_dense_pairable(int m, const DenseWeights &w0, const DenseWeights &w1, bool a8_0, bool a8_1) {
   if (!w0.valid() || !w1.valid() || m < 1) return false;
+  if (w0.kind == DenseKind::i8g32 || w1.kind == DenseKind::i8g32) return false;
   const bool u0 = a8_0 && w0.kind == DenseKind::i8, u1 = a8_1 && w1.kind == DenseKind::i8;
   if (w0.kind == DenseKind::i8 && w1.kind == DenseKind::i8 && u0 != u1) return false;
   const auto args = [m](const DenseWeights &w) {
@@ -1614,6 +1935,7 @@ sycl::event pf_dense_pair(sycl::queue &q, int m, const DenseWeights &w0, const b
     A[i].b16 = o[i]->b16;
     A[i].ld = o[i]->ld > 0 ? o[i]->ld : w[i]->n;
     if (A[i].ld < w[i]->n) throw std::invalid_argument("pf_dense_pair: ld < n");
+    if (o[i]->gate) throw std::invalid_argument("pf_dense_pair: no PfOut::gate");
     // one input in one scratch (the GDN in_proj's qkv | z): quantised once
     const bool same = i == 1 && A[1].aq == A[0].aq && a1 == a0 && lda1 == lda0 && A[1].full == A[0].full && A[1].tail == A[0].tail && A[1].row == A[0].row;
     if (A[i].aq && !same) quant_a8(q, A[i]);
@@ -1643,6 +1965,7 @@ sycl::event pf_dense_quant(sycl::queue &q, int m, const DenseWeights &w, const b
   A.b16 = out.b16;
   A.ld = out.ld > 0 ? out.ld : w.n;
   if (A.ld < w.n) throw std::invalid_argument("pf_dense_quant: ld < n");
+  if (out.gate) throw std::invalid_argument("pf_dense_quant: no PfOut::gate");
   if (!rq.src || !rq.dst || !rq.scl || rq.cols <= 0 || rq.cols % kQuantGroup) throw std::invalid_argument("pf_dense_quant: row quantiser");
   const PairQuant pq{rq.src, rq.cols, rq.dst, rq.scl, static_cast<size_t>(m) * (rq.cols / kQuantGroup), rq.rot};
   // the SLM body at one tile per work-group: pf_dense's bits at every tile count

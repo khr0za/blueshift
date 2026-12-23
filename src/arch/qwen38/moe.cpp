@@ -1,7 +1,9 @@
+// Changed by khr0za.
 #include "xenithium/arch/qwen38/moe.hpp"
 
 #include "xenithium/arch/qwen38/runtime_vram.hpp"
 #include "xenithium/kernels/moe/moe_fp8.hpp"
+#include "xenithium/kernels/moe/moe_i8.hpp"
 
 #include <algorithm>
 #include <cstdlib>
@@ -21,7 +23,7 @@ kernels::MoeBlobLayout moe_blob_layout(const ExpertLayout &lay) {
 
 util::CardSpans expert_spans(const Config &cfg, int cards) { return kernels::moe_even_spans(cfg.moe_inter, cards); }
 
-int expert_span_piece(const Config &cfg) { return cfg.fp8_experts() ? kernels::kMoeSpanGroup : kernels::kMoeSpanHalf; }
+int expert_span_piece(const Config &cfg) { return cfg.w8_experts() ? kernels::kMoeSpanGroup : kernels::kMoeSpanHalf; }
 
 util::CardSpans expert_spans_by_weights(const Config &cfg, std::span<const uint32_t> weights) {
   constexpr size_t kPair = 2;
@@ -58,6 +60,10 @@ kernels::MoeBlobLayout expert_card_layout(const Config &cfg, const kernels::MoeS
     if (!shape.tp) throw std::runtime_error("qwen38 moe: FP8 experts run the expert TP layout only (moe_tp)");
     return kernels::moe_fp8_blob(cfg.hidden, cfg.moe_inter, shape.span(), stride);
   }
+  if (cfg.int8_experts()) {
+    if (!shape.tp) throw std::runtime_error("qwen38 moe: int8 experts run the expert TP layout only (moe_tp)");
+    return kernels::moe_i8_blob(cfg.hidden, cfg.moe_inter, shape.span(), stride);
+  }
   if (shape.tp) return kernels::moe_tp_layout(cfg.hidden, cfg.moe_inter, shape.span(), stride);
   const ExpertLayout full = ExpertLayout::of(cfg);
   if (stride) *stride = full.stride;
@@ -84,7 +90,8 @@ kernels::MoeShape moe_shape(const Config &cfg, int cards, bool tp, const util::C
                                   " (set ModelOptions::expert_spans where the options are built: expert_spans(cfg, cards) is the equal split)");
     s.spans = spans;
   }
-  s.format = cfg.fp8_experts() ? kernels::MoeWeightFormat::fp8 : kernels::MoeWeightFormat::w4;  // FP8: W8A16 (kernels/moe/moe_fp8.hpp)
+  // FP8: W8A16 (kernels/moe/moe_fp8.hpp); int8: W8A16, and W8A8 for prompt reads on request (kernels/moe/moe_i8.hpp)
+  s.format = cfg.fp8_experts() ? kernels::MoeWeightFormat::fp8 : cfg.int8_experts() ? kernels::MoeWeightFormat::i8 : kernels::MoeWeightFormat::w4;
   return s;
 }
 

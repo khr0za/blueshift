@@ -1,2 +1,9 @@
-<?xml version="1.0" encoding="UTF-8"?>
-<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" shape-rendering="crispEdges" role="img" aria-label="Xenithium"><rect x="0" y="0" width="3" height="3" fill="#009486"></rect><rect x="12" y="0" width="3" height="3" fill="#009486"></rect><rect x="4" y="4" width="3" height="3" fill="#009486"></rect><rect x="8" y="4" width="3" height="3" fill="#009486"></rect><rect x="4" y="8" width="3" height="3" fill="#009486"></rect><rect x="8" y="8" width="3" height="3" fill="#009486"></rect><rect x="0" y="12" width="3" height="3" fill="#009486"></rect><rect x="12" y="12" width="3" height="3" fill="#009486"></rect></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="Blueshift">
+<title>Blueshift</title>
+<linearGradient id="b" gradientUnits="userSpaceOnUse" x1="6.5" y1="0" x2="121.5" y2="0">
+<stop stop-color="#ff6243"/>
+<stop offset="0.42" stop-color="#aa5ade"/>
+<stop offset="0.75" stop-color="#2a6fff"/>
+</linearGradient>
+<path fill="none" stroke="url(#b)" stroke-width="11" stroke-linecap="round" d="M6.5 64C12.2 40.4 17.6 18 23.9 18C35.3 18 43.8 110 55.2 110C64.1 110 70.8 18 79.8 18C86.9 18 92.2 110 99.3 110C104.9 110 109.1 18 114.7 18C117.2 18 119.3 40.4 121.5 64"/>
+</svg>

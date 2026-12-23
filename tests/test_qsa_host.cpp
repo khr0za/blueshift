@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Host-only gate for QSA (precise floating point, like the code under test): YaRN correction
 // bounds, the rotary table, the int8 KV codes.
 #include <algorithm>
@@ -9,7 +10,9 @@
 #include <vector>
 
 #include "xenithium/kernels/pack.hpp"
+#include "xenithium/kernels/attention/qsa_parts.hpp"
 #include "xenithium/kernels/attention/qsa_ref.hpp"
+#include "xenithium/kernels/attention/qsa_shape.hpp"
 #include "xenithium/kernels/attention/trained_qsa_pages.hpp"
 
 namespace {
@@ -117,6 +120,42 @@ void test_host() {
                   std::sqrt(e8 / ss));
     expect(ok, what);
   }
+  {
+    // int8-v4 codes of centred V rows (QsaWeights::v_mean): the codes of x - mean; an all-zero mean changes nothing; on
+    // rows that share an offset four times their spread, the centred codes are the closer ones.
+    std::mt19937 rng(12);
+    std::normal_distribution<float> nd(0.f, 1.f);
+    std::vector<float> mean(256), zero(256, 0.f);
+    for (auto &v : mean) v = 4.f * nd(rng);
+    bool same = true;
+    double err[2] = {0, 0};  // squared error of the restored rows: plain, centred
+    for (int rep = 0; rep < 100; ++rep) {
+      std::vector<float> x(256), less(256);
+      for (int i = 0; i < 256; ++i) x[i] = bfr(mean[i] + nd(rng)), less[i] = x[i] - mean[i];
+      std::vector<int8_t> c[4];
+      uint16_t sc[4][k::kQsaV4Scales];
+      for (auto &v : c) v.resize(256);
+      k::qsa_ref_v4(x.data(), c[0].data(), sc[0]);
+      k::qsa_ref_v4(x.data(), c[1].data(), sc[1], mean.data());
+      k::qsa_ref_v4(less.data(), c[2].data(), sc[2]);
+      k::qsa_ref_v4(x.data(), c[3].data(), sc[3], zero.data());
+      same &= c[1] == c[2] && std::equal(sc[1], sc[1] + k::kQsaV4Scales, sc[2]);
+      same &= c[0] == c[3] && std::equal(sc[0], sc[0] + k::kQsaV4Scales, sc[3]);
+      for (int way = 0; way < 2; ++way) {
+        std::vector<float> back(256);
+        for (int i = 0; i < 256; ++i) back[i] = static_cast<float>(c[way][i]) * k::bf16_value(sc[way][i / k::kQsaV4Group]);
+        k::qsa_ref_vrot(back.data(), 256);
+        for (int i = 0; i < 256; ++i) {
+          const double e = static_cast<double>(back[i]) + (way ? mean[i] : 0.f) - x[i];
+          err[way] += e * e;
+        }
+      }
+    }
+    char what[240];
+    std::snprintf(what, sizeof what, "int8-v4 codes of centred V rows: the codes of x - mean, a zero mean changes nothing; RMS error centred / plain %.2f",
+                  std::sqrt(err[1] / err[0]));
+    expect(same && err[1] < 0.25 * err[0], what);
+  }
 }
 
 void test_trained_pages() {
@@ -190,8 +229,66 @@ void test_trained_plan_regressions() {
 
 }  // namespace
 
+// qsa_rows in two calls per card (the prefill's owner selection): every card's select is submitted before any card's
+// rest, whose wait for the other cards' rows the caller queues first. One pass (select and rest card by card) made
+// cards 0-2 of four time out in that wait.
+void test_rows_call_order() {
+  for (int cards = 1; cards <= 4; ++cards) {
+    k::QsaRowsCall calls[8];
+    int n = k::qsa_rows_call_order(cards, true, calls);
+    bool ok = n == 2 * cards;
+    for (int i = 0; ok && i < n; ++i) ok = calls[i].card == i % cards && calls[i].part == (i < cards ? k::QsaRowsPart::select : k::QsaRowsPart::rest);
+    expect(ok, "qsa_rows call order, " + std::to_string(cards) + " card(s), owner selection: select on every card, then rest on every card");
+    n = k::qsa_rows_call_order(cards, false, calls);
+    ok = n == cards;
+    for (int i = 0; ok && i < n; ++i) ok = calls[i].card == i && calls[i].part == k::QsaRowsPart::all;
+    expect(ok, "qsa_rows call order, " + std::to_string(cards) + " card(s), no owner selection: one whole call per card");
+  }
+}
+
+// The shapes the integer-XMX prefill attention serves (qsa_shape.hpp: the server's refusal, qsa_rows' check and the
+// kernel's instance ask the same rule) and its q codes' size.
+void test_pf_xmx_shapes() {
+  auto shape = [](int q_heads, int kv_heads, int cards, k::QsaKv kv, k::QsaKvSplit split = k::QsaKvSplit::heads, int card = 0) {
+    k::QsaShape s;
+    s.q_heads = q_heads, s.kv_heads = kv_heads, s.cards = cards, s.card = card, s.kv = kv, s.split = split;
+    return s;
+  };
+  const k::QsaKv v4 = k::QsaKv::i8v4;
+  const k::QsaShape q4_1 = shape(16, 2, 1, v4), q4_2 = shape(16, 2, 2, v4), fn_4 = shape(24, 2, 4, v4);
+  expect(k::qsa_pf_xmx_fits(q4_1) && q4_1.lgrp() == 8 && q4_1.hkv() == 2 && k::qsa_pf_xmx_fits(q4_2) && q4_2.lgrp() == 8 && q4_2.hkv() == 1 &&
+             !k::qsa_pf_xmx_fits(shape(16, 2, 4, v4)),
+         "xmx prefill shapes, 16 q / 2 kv heads (Qwen4-35B-A3B), int8-v4 KV: one card (2 kv heads x 8) and two cards (1 x 8) fit, four cards (1 x 4) do not");
+  {
+    bool ok = true;
+    for (int card = 0; card < 4; ++card) {
+      const k::QsaShape s = shape(24, 2, 4, v4, k::QsaKvSplit::heads, card);
+      ok &= k::qsa_pf_xmx_fits(s) && s.lgrp() == 6 && s.hkv() == 1 && s.attn_grp() == 6 && s.attn_hq() == 6;
+      const k::QsaShape t = shape(24, 2, 4, v4, k::QsaKvSplit::tokens, card);
+      ok &= k::qsa_pf_xmx_fits(t) && t.hkv() == 1 && t.attn_grp() == k::kQsaPfXmxSplitGroup;
+    }
+    ok &= k::qsa_pf_xmx_fits(shape(24, 2, 1, v4)) && k::qsa_pf_xmx_fits(shape(24, 2, 2, v4));
+    ok &= !k::qsa_pf_xmx_fits(shape(16, 2, 4, v4, k::QsaKvSplit::tokens));
+    expect(ok, "xmx prefill shapes, 24 q / 2 kv heads (Flash-Next), int8-v4 KV: each of four cards fits at 6 q heads of one kv head, "
+               "or at its 12 with the split by tokens; one / two cards fit at 12 per kv head; the split by tokens at 8 does not");
+  }
+  expect(k::qsa_pf_xmx_fits(shape(12, 2, 1, v4)), "xmx prefill shapes, 12 q / 2 kv heads on one card (2 kv heads x 6: the GPU gate's g6), int8-v4 KV: fits");
+  {
+    bool ok = true;
+    for (const k::QsaKv kv : {k::QsaKv::i8, k::QsaKv::bf16})
+      for (const k::QsaShape &s : {shape(16, 2, 1, kv), shape(24, 2, 4, kv)}) ok &= k::qsa_pf_xmx_fits(s) == (kv == k::QsaKv::i8);
+    expect(ok, "xmx prefill shapes: int8 KV fits at 8 and at 6 q heads per kv head, bf16 KV does not");
+  }
+  expect(k::qsa_pf_xmx_qcode_row_bytes(8) == 6208 && k::qsa_pf_xmx_qcode_bytes(fn_4, 192) == 897024u && k::qsa_pf_xmx_qcode_bytes(q4_1, 192) == 2383872u &&
+             k::qsa_part_slots(k::kQsaPfTiles) == 5,
+         "xmx prefill q codes: 6,208 bytes per (row, kv head) at 8 heads, 4,672 at 6 (192 rows: 897,024 on a four-card Flash-Next card, "
+         "2,383,872 on one Qwen4 card); 5 partial slots per (row, kv head)");
+}
+
 int main() {
   test_host();
+  test_pf_xmx_shapes();
+  test_rows_call_order();
   test_trained_pages();
   test_trained_plan_regressions();
   if (g_failures) {

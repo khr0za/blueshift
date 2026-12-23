@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the catalog's "Capacity & memory" settings: slots, context, KV cache, cards and the MoE experts' placement.
 // One entry per setting: the field it fills, its bounds and its description (the help panel and the docs row of
 // docs/server-env.md); the default is the field's initialiser.
@@ -15,7 +16,7 @@ constexpr Choice kEmuCardChoices[] = {{"off", "off (the real cards)"}, {"b70", "
     {"b60", "Arc Pro B60 (20 cores, 24 GB)"}, {"b50", "Arc Pro B50 (16 cores, 16 GB)"}};
 constexpr Choice kLaunchProfileChoices[] = {{"auto", "auto (from the card)"}, {"b70", "Arc Pro B70 (32 cores)"}, {"b65", "Arc Pro B65 (20 cores)"},
     {"b60", "Arc Pro B60 (20 cores)"}, {"b50", "Arc Pro B50 (16 cores)"}};
-constexpr Choice kQ38TpChoices[] = {{"2", "TP2 (cards 0 and 1)"}, {"4", "TP4 (cards 0-3)"}, {"1", "TP1 (one card)"}};
+constexpr Choice kQ38TpChoices[] = {{"2", "TP2 (cards 0 and 1)"}, {"4", "TP4 (cards 0-3)"}, {"8", "TP8 (cards 0-7)"}, {"1", "TP1 (one card)"}};
 constexpr Choice kQ38CardChoices[] = {{"0"}, {"1"}};
 constexpr Choice kKvPoolTokensChoices[] = {{"auto", "auto (sized for the model)"}};
 constexpr std::string_view kKvPoolTokensWords[] = {"auto"};
@@ -40,7 +41,12 @@ constexpr Choice kKvLendKeepChoices[] = {{"8192"}, {"32768"}, {"131072"}};
 constexpr Choice kKvLendParkSChoices[] = {{"0", "never"}, {"60"}, {"300"}, {"900"}, {"3600"}};
 constexpr Choice kKvLendPressureChoices[] = {{"kv"}, {"lru"}, {"idle"}};
 constexpr Choice kKvLendGraceSChoices[] = {{"30"}, {"60"}, {"300"}};
+constexpr Choice kKvAdmitChoices[] = {{"full-speed", "below the full-speed size"}, {"pool", "up to the whole pool"}};
 constexpr Choice kExpertExchangeChoices[] = {{"on"}, {"off"}};
+constexpr Choice kDirectLruChoices[] = {{"", "auto (when the cold experts do not fit)"}, {"0", "off (the GGUF map)"}, {"1", "on"}};
+constexpr Choice kPreloadColdChoices[] = {{"", "only when all cold experts fit"}, {"0", "never"}, {"1", "up to the bound"}};
+constexpr Choice kEngramNumaDupChoices[] = {{"auto", "auto (2-socket host with >= 2.5x table size free on Node 1)"},
+    {"1", "force on (2-socket hosts)"}, {"0", "off"}};
 constexpr Choice kExpertCacheChoices[] = {{"auto", "auto (while some experts stay cold)"}, {"0", "off"}, {"512"}, {"1024"}};
 constexpr std::string_view kExpertCacheWords[] = {"auto"};
 constexpr Choice kExpertCacheKeepChoices[] = {{"1"}, {"0.75"}, {"1.5"}, {"2"}};
@@ -120,7 +126,7 @@ constexpr Setting kEntries[] = {
          "Unlike `XEN_EMU_CARD` it hides no memory, so a model that needs a B70's memory runs with a smaller card's shapes. A card with more "
          "cores than the card runs with is refused. The load log's `profile:` line names what was chosen."},
     {.key = "XEN_Q38_TP", .flag = "--tp", .label = "Cards (tensor parallel)", .group = Group::capacity, .kind = Kind::choice,
-     .bounds = {.choices = kQ38TpChoices}, .bind = bind<&serve::Options::tp>(), .value_hint = "1|2|4", .needs = {Capability::moe_runtime_cards},
+     .bounds = {.choices = kQ38TpChoices}, .bind = bind<&serve::Options::tp>(), .value_hint = "1|2|4|8", .needs = {Capability::moe_runtime_cards},
      .moves_memory = true, .file = FileScope::model,
      .brief = "qwen38: how many cards it runs on (kept apart from qwen35's setting).\n"
          "\n"
@@ -152,8 +158,7 @@ constexpr Setting kEntries[] = {
          "max context (fewer than min(slots, 4) contexts when that room would not fit beside them)\n"
          "- qwen38, some experts cold (TP1 / TP2): the experts get the VRAM; the pool is min(slots, 4) contexts of at most the trained length, at "
          "least one max context\n"
-         "\n"
-         "nemochonk has no pool: it allocates max context x slots at load and does not use this setting.\n"
+         "- nemochonk: the VRAM left beside every expert, at least one and at most slots x max context\n"
          "\n"
          "Gives (a larger number): + room for long conversations running side by side.\n"
          "Takes (a larger number): - VRAM. On qwen38 TP1 / TP2 it comes out of the hot experts, so decode and prompt reading slow down.\n"
@@ -347,6 +352,17 @@ constexpr Setting kEntries[] = {
      .kind = Kind::real, .bounds = {.lo = 0, .choices = kKvLendGraceSChoices}, .bind = bind<&serve::Options::kv_lend_grace_s>(), .unit = "s",
      .value_hint = "S", .needs = {Capability::expert_tiering}, .hidden = true,
      .brief = "qwen38, lending pressure `idle`: how long a cached conversation is safe from being dropped for the experts."},
+    {.key = "XEN_KV_ADMIT", .flag = "--kv-admit", .label = "KV a new request may fill", .group = Group::capacity, .kind = Kind::choice,
+     .bounds = {.choices = kKvAdmitChoices}, .bind = bind<&serve::Options::kv_admit>(), .value_hint = "full-speed|pool",
+     .brief = "When a new request starts beside running ones. A request that runs alone always starts.\n"
+         "\n"
+         "`full-speed`  only while its prompt and reply (counted up to 8,192 tokens) fit into the KV size that keeps the model at full speed; else it "
+         "waits. With KV lending that is the size at which no expert leaves the VRAM; for other models it is the whole pool\n"
+         "`pool`  while it fits into the whole KV pool\n"
+         "\n"
+         "Gives (full-speed): + speed of the running streams when long chats meet.\n"
+         "Takes (full-speed): - time in the queue for the request that waits.\n"
+         "Output: identical."},
     {.key = "XEN_EXPERT_EXCHANGE", .flag = "--expert-exchange", .label = "Hot experts follow the traffic", .group = Group::capacity, .kind = Kind::choice,
      .bounds = {.choices = kExpertExchangeChoices}, .bind = bind<&serve::Options::expert_exchange>(), .value_hint = "on|off",
      .needs = {Capability::expert_tiering},
@@ -384,6 +400,156 @@ constexpr Setting kEntries[] = {
          "\n"
          "Gives (more): + room if something else needs GPU memory.\n"
          "Takes (more): - cached experts, so slower decode."},
+    // GLM-5.3-Flash / DeepSeek-V4.1-Flash (IQ experts)
+    {.key = "XEN_WAIT_WARM_S", .flag = "--wait-warm", .label = "Wait for the cold-expert warm read", .group = Group::capacity, .kind = Kind::integer,
+     .bounds = {.lo = 0}, .bind = bind<&serve::Options::wait_warm_s>(), .unit = "s", .value_hint = "S", .hidden = true,
+     .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash: before it serves, the server waits up to this many seconds for the background warm read of the "
+         "cold experts and the cold pre-warm. 0: no wait (the default)."},
+    {.key = "XEN_EXCHANGE_LIMIT", .label = "Expert exchanges per step (GLM-5.3, DeepSeek-V4.1)", .group = Group::capacity, .kind = Kind::integer,
+     .bounds = {.lo = 0, .hi = 8, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash: the live expert exchange. During decode the most-read cold experts move into VRAM in place of "
+         "the least-read hot ones, at most this many per step (0 to 8), copied while the cards generate. Empty: 4 on GLM-5.3-Flash, 2 on "
+         "DeepSeek-V4.1-Flash. 0: no exchange."},
+    {.key = "XEN_EXCHANGE_CACHE_GIB", .label = "Exchange page cache (GLM-5.3, DeepSeek-V4.1)", .group = Group::capacity, .kind = Kind::real,
+     .bounds = {.lo = 0, .hi = 1e6, .empty_ok = true}, .unit = "GiB", .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash with the live expert exchange: the page cache kept for the GGUF pages of experts that entered "
+         "VRAM. Past it the oldest are dropped from the cache. Empty: 4. 0: no limit."},
+    {.key = "XEN_EXCHANGE_READ_MS", .label = "Exchange page read wait (GLM-5.3)", .group = Group::capacity, .kind = Kind::real,
+     .bounds = {.lo = 0, .hi = 60000, .empty_ok = true}, .unit = "ms", .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the live expert exchange: how long the exchange waits for the GGUF pages of one batch to come into the page cache. "
+         "An exchange whose pages are not there by then is skipped. Empty: 25 ms. 0: only exchanges whose pages are in the cache now."},
+    {.key = "XEN_HOT_GIB", .label = "Hot experts VRAM cap (GLM-5.3)", .group = Group::capacity, .kind = Kind::real,
+     .bounds = {.lo = 0, .hi = 1e6, .empty_ok = true}, .unit = "GiB", .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash: at most this much VRAM per card for the hot experts and the exchange's spares. The free VRAM less --reserve still "
+         "applies. Empty: all the free VRAM less --reserve."},
+    {.key = "XEN_DS_MIN_MEM_GIB", .label = "Least MemAvailable at load (DeepSeek-V4.1)", .group = Group::capacity, .kind = Kind::real,
+     .bounds = {.lo = 0, .hi = 1e6, .empty_ok = true}, .unit = "GiB", .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash: the MemAvailable below which the server refuses to load (the cold experts are read through the page cache). Empty: "
+         "60. 0: no check."},
+    {.key = "XEN_HOT_RANK_FILE", .label = "Ranking under test (DeepSeek-V4.1)", .group = Group::capacity, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .value_hint = "FILE", .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash: a hot-expert ranking file under test (for example a new capture of the probe's --save-rank-decode), read in "
+         "place of --hot-rank. The model's own file stays as it is. Empty or 0: --hot-rank."},
+    {.key = "XEN_COLD_LAYER_MIN", .label = "First cold MoE layer", .group = Group::capacity, .kind = Kind::integer,
+     .bounds = {.lo = 0, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "Keep every expert of model layers below this layer index resident in VRAM, placing cold experts only in this layer and above. "
+         "Empty or `0`: off (rank all layers together)."},
+    {.key = "XEN_DIRECT_FULL", .label = "Cold experts in a host slab (GLM-5.3)", .group = Group::capacity, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash: the cold experts live in host memory read with O_DIRECT at load (the full slab when they all fit, else the direct "
+         "cache), not in the page cache. On by default; `0`: the page cache, filled at load and by the cold pre-warm."},
+    {.key = "XEN_DIRECT_MIRROR", .label = "Full host mirror of MoE experts", .group = Group::capacity, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "Allocate a direct host slab extent for every expert including hot ones when live exchange is active, so an exchange copies nothing "
+         "back from VRAM. Off by default (`0` or empty); `1`: on when every expert fits in the direct cache."},
+    {.key = "XEN_DIRECT_LRU", .label = "Direct cache of cold experts", .group = Group::capacity, .kind = Kind::choice,
+     .bounds = {.choices = kDirectLruChoices, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash: the direct cache, a slab of host memory that holds cold experts read with O_DIRECT in place of "
+         "the page cache.\n"
+         "\n"
+         "`empty`  on when the cold experts' bytes are above the cache's size (the default)\n"
+         "`0`  off: the GGUF map, and no full slab\n"
+         "`1`  on"},
+    {.key = "XEN_DIRECT_CACHE_GIB", .label = "Direct cache size", .group = Group::capacity, .kind = Kind::real, .bounds = {.lo = 0, .empty_ok = true},
+     .unit = "GiB", .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash: the size of the direct cache's slab. Empty or 0: the smaller of the cgroup room less 10 GiB "
+         "and MemAvailable less 22 GiB."},
+    {.key = "XEN_DIRECT_READERS", .label = "Direct cache readers", .group = Group::capacity, .kind = Kind::integer,
+     .bounds = {.lo = 1, .hi = 64, .empty_ok = true}, .unit = "threads", .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash with the direct cache: the reader threads (1 to 64). Each read is one expert, three O_DIRECT "
+         "reads. Empty: 4."},
+    {.key = "XEN_PRELOAD_COLD", .label = "Cold pre-warm (GLM-5.3)", .group = Group::capacity, .kind = Kind::choice,
+     .bounds = {.choices = kPreloadColdChoices, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the cold experts in the page cache (not the direct cache): at load, a thread reads the cold experts' GGUF ranges "
+         "into the page cache, inside MemAvailable less a margin.\n"
+         "\n"
+         "`empty`  only when all the cold experts fit (the default)\n"
+         "`0`  never\n"
+         "`1`  up to the bound, best rank first, also when only a part fits"},
+    {.key = "XEN_WARM_ZERO_COUNT", .label = "Warm read past unused experts", .group = Group::capacity, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash: the background warm read of the cold experts goes on past the first expert that the route "
+         "counts never picked. Off by default (the read ends there); `1` turns it on."},
+    {.key = "XEN_COLD_PREFETCH_MAX", .label = "Cold read-ahead per request (DeepSeek-V4.1)", .group = Group::capacity, .kind = Kind::integer,
+     .bounds = {.lo = 0, .empty_ok = true}, .unit = "experts", .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash with XEN_COLD_BATCH_PREFETCH: the most cold experts of one request's list that the read-ahead asks the kernel to "
+         "read. Empty: 16."},
+    {.key = "XEN_DS_WARM_STOP_DECODE", .label = "Warm read pauses in decode (DeepSeek-V4.1)", .group = Group::capacity, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash: each decode step pauses the store's background warm read for XEN_DS_WARM_HOLD_MS, so the read stops in decode "
+         "and goes on when decode stops for that long. Off by default; `1` turns it on."},
+    {.key = "XEN_DS_WARM_HOLD_MS", .label = "Warm read pause (DeepSeek-V4.1)", .group = Group::capacity, .kind = Kind::real,
+     .bounds = {.lo = 10, .empty_ok = true}, .unit = "ms", .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash with XEN_DS_WARM_STOP_DECODE: how long each decode step pauses the warm read. Empty: 500 ms. At least 10."},
+    {.key = "XEN_DS41_PP2_CONTINUOUS", .label = "DeepSeek V4.1 continuous pipeline", .group = Group::capacity, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .hidden = true,
+     .brief = "Overlap the next decode step with the last PP2 microbatch. Default on with two or more sequences. Set 0 to drain each step."},
+    {.key = "XEN_DS41_PP2_TP4", .label = "DeepSeek V4.1 pipeline", .group = Group::capacity, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .hidden = true,
+     .brief = "Split 40 layers across two groups of four cards. Cards 4–7 run DSpark."},
+    {.key = "XEN_DS_DSPARK_HOST", .label = "DeepSeek V4.1 host drafter", .group = Group::capacity, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .hidden = true,
+     .brief = "Use the single-slot host drafter on ordinary TP. The two-stage pipeline always drafts on the second socket."},
+    {.key = "XEN_ENGRAM_CPU_ASYNC", .label = "DeepSeek V4.1 CPU Engram projection", .group = Group::capacity, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .needs = {Capability::arch_listed}, .output = Output::numerics, .hidden = true,
+     .brief = "Set to 1 to project layer 14 on AVX2 CPU cores during the first GPU layers. Requires a prewarmed table and int8 weights. "
+              "CPU sums can round differently. Empty or 0 keeps the GPU projection."},
+    {.key = "XEN_ENGRAM_PREWARM", .label = "Engram page-cache pre-warm (DeepSeek-V4.1)", .group = Group::capacity, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash: pre-warm the Engram n-gram table into the Linux page cache at load using parallel posix_fadvise(WILLNEED) and "
+         "sequential reads (no mlock), serving decode lookups without NVMe I/O. Empty: on when MemAvailable exceeds table size plus 64 GiB; `0`: off; "
+         "`1`: force on."},
+    {.key = "XEN_ENGRAM_NUMA_DUP", .label = "Engram 2x NUMA RAM replicas (DeepSeek-V4.1)", .group = Group::capacity, .kind = Kind::choice,
+     .bounds = {.choices = kEngramNumaDupChoices, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "DeepSeek-V4.1-Flash on a 2-socket Linux host: duplicate the read-only host Engram n-gram table into two MPOL_BIND RAM replicas "
+         "(Socket 0 and Socket 1), so Socket 1 GPUs and CPU threads read local DDR4 RAM without cross-socket traffic. Single-socket hosts keep one copy.\n"
+         "\n"
+         "`auto`  duplicate when two online NUMA nodes exist and Node 1 has at least 2.5x table size free (the default when empty)\n"
+         "`1`  force duplication on 2-socket hosts\n"
+         "`0`  off (single copy)"},
+    {.key = "XEN_MOE_CPU_PIN0", .label = "CPU pool cores of card 0", .group = Group::capacity, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .value_hint = "A-B,C", .delivery = Delivery::environment, .hidden = true,
+     .brief = "The MoE CPU pool (GLM-5.3-Flash, DeepSeek-V4.1-Flash, qwen38): the pool of card 0 runs one thread on each listed core, for example "
+         "`0-7,16-19`, in place of --moe-cpu-threads and --moe-cpu-cores. Empty: those flags."},
+    {.key = "XEN_MOE_CPU_PIN1", .label = "CPU pool cores of card 1", .group = Group::capacity, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .value_hint = "A-B,C", .delivery = Delivery::environment, .hidden = true,
+     .brief = "The MoE CPU pool (GLM-5.3-Flash, DeepSeek-V4.1-Flash, qwen38): the pool of card 1 runs one thread on each listed core, for example "
+         "`8-15,24-27`, in place of --moe-cpu-threads and --moe-cpu-cores. Empty: those flags."},
+    {.key = "XEN_MOE_CPU_PIN2", .label = "CPU pool cores of card 2", .group = Group::capacity, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .value_hint = "A-B,C", .delivery = Delivery::environment, .hidden = true,
+     .brief = "The MoE CPU pool (GLM-5.3-Flash, DeepSeek-V4.1-Flash, qwen38): the pool of card 2 runs one thread on each listed core, in place of "
+         "--moe-cpu-threads and --moe-cpu-cores. Empty: those flags."},
+    {.key = "XEN_MOE_CPU_PIN3", .label = "CPU pool cores of card 3", .group = Group::capacity, .kind = Kind::text, .bounds = {.empty_ok = true},
+     .value_hint = "A-B,C", .delivery = Delivery::environment, .hidden = true,
+     .brief = "The MoE CPU pool (GLM-5.3-Flash, DeepSeek-V4.1-Flash, qwen38): the pool of card 3 runs one thread on each listed core, in place of "
+         "--moe-cpu-threads and --moe-cpu-cores. Empty: those flags."},
+    {.key = "XEN_MOE_CPU_FAST", .label = "CPU pool fast schedule (IQ)", .group = Group::capacity, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash: the CPU pool runs its IQ jobs in tiles from one job list per request, and each thread "
+         "prefetches its next job. The same sums: the bits do not change. Off by default; `1` turns it on."},
+    {.key = "XEN_MOE_CPU_GU_TILES", .label = "CPU pool gate/up tiles per job", .group = Group::capacity, .kind = Kind::integer,
+     .bounds = {.lo = 1, .hi = 64, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash with XEN_MOE_CPU_FAST: the tiles of one gate/up job (1 to 64). Empty: 1."},
+    {.key = "XEN_MOE_CPU_DN_TILES", .label = "CPU pool down tiles per job", .group = Group::capacity, .kind = Kind::integer,
+     .bounds = {.lo = 1, .hi = 256, .empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash with XEN_MOE_CPU_FAST: the tiles of one down job (1 to 256). Empty: 4."},
+    {.key = "XEN_MOE_CPU_LEAD", .label = "CPU pool read-ahead per stream", .group = Group::capacity, .kind = Kind::integer,
+     .bounds = {.lo = 0, .hi = 65536, .empty_ok = true}, .unit = "B", .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash and DeepSeek-V4.1-Flash with XEN_MOE_CPU_FAST: the lead-in bytes per stream that a job prefetches. Empty: 2048. 0: "
+         "none."},
+    {.key = "XEN_MOE_CPU_STEAL", .label = "CPU pool work stealing", .group = Group::capacity, .kind = Kind::toggle, .bounds = {.empty_ok = true},
+     .delivery = Delivery::environment, .hidden = true,
+     .brief = "The MoE CPU pool (GLM-5.3-Flash, DeepSeek-V4.1-Flash, qwen38), default schedule only: a thread with no job left computes again a job "
+         "that another thread took more than XEN_MOE_CPU_STEAL_US ago and has not finished. Off by default; `1` turns it on. Not with "
+         "XEN_MOE_CPU_FAST."},
+    {.key = "XEN_MOE_CPU_STEAL_US", .label = "CPU pool steal delay", .group = Group::capacity, .kind = Kind::integer,
+     .bounds = {.lo = 0, .hi = 1000000, .empty_ok = true}, .unit = "us", .delivery = Delivery::environment, .hidden = true,
+     .brief = "With XEN_MOE_CPU_STEAL (GLM-5.3-Flash, DeepSeek-V4.1-Flash, qwen38): how long a job runs on its thread before another thread may "
+         "compute it again, in microseconds. Empty: 30."},
+    {.key = "XEN_MOE_CPU_JOIN", .label = "CPU rows joined in the combine (GLM-5.3)", .group = Group::capacity, .kind = Kind::toggle,
+     .bounds = {.empty_ok = true}, .delivery = Delivery::environment, .hidden = true,
+     .brief = "GLM-5.3-Flash with the full slab of cold experts: a step's combine reads the CPU pool's rows itself, so the wait launch and its copy do "
+         "not run. The same sum. On by default; `0`: the wait launch copies the rows."},
 };
 
 }  // namespace

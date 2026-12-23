@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · the qwen35 runtime's settings profiles (src/arch/qwen35/serve.cpp reads the options): the dense
 // Qwen3.8-27B's, and the rules every arch of this runtime shares (llama and flint add theirs in their own files).
 #include "xenithium/arch/qwen35/settings.hpp"
@@ -243,7 +244,7 @@ st::Profile settings_profile(const model::ModelConfig *) {
   p.has = {C::dense_runtime_cards, C::page_select, C::trained_select, C::decode_numerics, C::segment_rows, C::int4_prefill_gemm, C::int4_prefill_numerics,
            C::two_stage_head, C::lm_head_formats, C::block_drafter, C::drafter_switch, C::two_drafters, C::draft_trees, C::draft_scheduling,
            C::onednn_prefill, C::vision, C::kv_lend, C::dense_step, C::gqa_prefill, C::adapters, C::yarn};
-  p.reads = {"XEN_DRAFTER_INT4", "XEN_PREFILL_MERGE", "XEN_TP_SPLIT"};
+  p.reads = {"XEN_DRAFTER_INT4", "XEN_PREFILL_MERGE", "XEN_DENSE_BYTES", "XEN_TP_SPLIT"};
   p.narrow.push_back({.key = "XEN_SLOTS", .lo = 1, .hi = 16});
   p.narrow.push_back({.key = "XEN_DRAFTER_MTP_FROM", .lo = 0, .hi = 16});
   std::vector<st::Rule> rules = dense27_rules();

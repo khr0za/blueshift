@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen38 int8-v4 V centring (ModelOptions::kv_v_mean): the QSA layers' V means from a calibration prompt.
 //
 // The int4 V codes of int8-v4 cover each 32-dim block's spread; a kv head's V rows share a large common offset (a fixed
@@ -10,6 +11,7 @@
 #include <vector>
 
 #include "model_internal.hpp"
+#include "xenithium/util/sha256.hpp"
 
 namespace xenithium::arch::qwen38 {
 
@@ -50,9 +52,9 @@ int Model::calibrate_v_means(std::span<const int32_t> tokens) {
   if (v_means_set_) throw std::logic_error("qwen38 model: the V means are set once (calibrate_v_means ran)");
   if (tokens.empty() || static_cast<int64_t>(tokens.size()) > cap_)
     throw std::invalid_argument("qwen38 model: calibrate_v_means takes 1.." + std::to_string(cap_) + " tokens (got " + std::to_string(tokens.size()) + ")");
-  if (graphs_recorded() > 0)
-    throw std::logic_error("qwen38 model: calibrate_v_means before any graph is recorded (" + std::to_string(graphs_recorded()) +
-                           " are: they keep the uncentred kernels)");
+  // the step graphs and the prompt-call graphs (the drafter's pass graphs hold no target layer)
+  if (const int recorded = graphs_recorded() + pf_graphs_recorded(); recorded > 0)
+    throw std::logic_error("qwen38 model: calibrate_v_means before any graph is recorded (" + std::to_string(recorded) + " are: they keep the uncentred kernels)");
   const size_t sum_bytes = qs_.layers.size() * static_cast<size_t>(qs_.shape_of(0).hkv()) * k::kQsaDim * sizeof(float);
   for (int c = 0; c < nc_; ++c) fab_.compute(c).memset(cards_[static_cast<size_t>(c)]->v_sum, 0, sum_bytes).wait();
   const int keep_slot = slot_;
@@ -96,6 +98,7 @@ void Model::set_v_means(int rows) {
     }
     throw std::logic_error("qwen38 model: no card holds kv head " + std::to_string(kv_head));
   };
+  util::Sha256 id;
   for (int c = 0; c < nc_; ++c) {
     const k::QsaShape s = qs_.shape_of(c);
     const int hkv = s.hkv();
@@ -105,11 +108,13 @@ void Model::set_v_means(int rows) {
         for (int d = 0; d < k::kQsaDim; ++d)
           mean[(li * static_cast<size_t>(hkv) + static_cast<size_t>(kh)) * k::kQsaDim + static_cast<size_t>(d)] =
               static_cast<float>(static_cast<double>(sum_of(s.kv0() + kh, li, d)) / rows);
+    id.update({reinterpret_cast<const char *>(mean.data()), mean.size() * sizeof(float)});
     Card &K = *cards_[static_cast<size_t>(c)];
     fab_.compute(c).memcpy(K.v_mean, mean.data(), mean.size() * sizeof(float)).wait();
     for (size_t li = 0; li < layers; ++li)
       qs_.w[static_cast<size_t>(c)][static_cast<size_t>(qs_.layers[li])].v_mean = K.v_mean + li * static_cast<size_t>(hkv) * k::kQsaDim;
   }
+  v_mean_id_ = util::hex(id.finish());
   v_means_set_ = true;
 }
 

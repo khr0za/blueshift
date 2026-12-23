@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen38 MTP drafter on the cards: load and the draft passes (Model members).
 //
 // A pass (rows = 1..4 positions p .. p + rows - 1), per card, in the target's kernels:
@@ -95,6 +96,25 @@ void pack_mtp_experts_fp8(const model::Checkpoint &ck, const Config &cfg, const 
     }
     const k::Fp8ExpertSrc src = fp8_expert_src(bytes);
     for (size_t c = 0; c < lay.size(); ++c) k::fp8_pack_expert(lay[c], src, host[c].data() + static_cast<size_t>(e) * strides[c]);
+  });
+}
+
+// The same for int8 experts (kernels::i8_expert_layout).
+void pack_mtp_experts_i8(const model::Checkpoint &ck, const Config &cfg, const util::CardSpans &spans, int threads, std::span<const size_t> strides,
+                         std::vector<std::vector<uint8_t>> &host) {
+  std::vector<k::I8ExpertLayout> lay;
+  for (int c = 0; c < spans.cards; ++c) lay.push_back(k::i8_expert_layout(cfg.hidden, cfg.moe_inter, spans[c]));
+  parallel_for_n(cfg.experts, threads, [&](int e) {
+    const auto ts = expert_tensors_i8(ck, mtp_experts_prefix(), e);
+    check_expert_i8(lay.front(), ts);
+    std::array<std::vector<uint8_t>, 6> raw;
+    std::array<const uint8_t *, 6> bytes{};
+    for (size_t i = 0; i < raw.size(); ++i) {
+      raw[i] = read_tensor(ck, *ts[i]);
+      bytes[i] = raw[i].data();
+    }
+    const k::I8ExpertSrc src = i8_expert_src(bytes);
+    for (size_t c = 0; c < lay.size(); ++c) k::i8_pack_expert(lay[c], src, host[c].data() + static_cast<size_t>(e) * strides[c]);
   });
 }
 
@@ -332,13 +352,19 @@ void Model::load_mtp(const std::string &dir) {
   const int I = cfg_.moe_inter;
   const bool gptq = ck.find(mtp_expert_name(0, "gate_proj", "qweight")) != nullptr;  // a baked drafter
   // The drafter's experts run on the target's expert kernels and blob layout, so their format must be the target's:
-  // keyed on the drafter checkpoint's own tensors (FP8: weight + weight_scale_inv), not on the target's config.
-  const bool drafter_fp8 = ck.find(mtp_expert_name(0, "gate_proj", "weight_scale_inv")) != nullptr;
-  if (drafter_fp8 != cfg_.fp8_experts())
-    throw std::runtime_error(std::string("qwen38 mtp: the drafter's experts are ") + (drafter_fp8 ? "FP8" : "int4") + ", the target's " +
-                             (cfg_.fp8_experts() ? "FP8" : "int4") + ": the MTP layer runs on the target's expert kernels, so they must match "
+  // keyed on the drafter checkpoint's own tensors (FP8: weight + weight_scale_inv; int8: weight + weight_scale), not on
+  // the target's config.
+  using Format = Config::ExpertFormat;
+  const Format drafter_format = ck.find(mtp_expert_name(0, "gate_proj", "weight_scale_inv")) ? Format::fp8
+                                : ck.find(mtp_expert_name(0, "gate_proj", "weight"))         ? Format::int8
+                                                                                             : Format::int4;
+  auto format_name = [](Format f) { return f == Format::fp8 ? "FP8" : f == Format::int8 ? "int8" : "int4"; };
+  if (drafter_format != cfg_.experts_format)
+    throw std::runtime_error(std::string("qwen38 mtp: the drafter's experts are ") + format_name(drafter_format) + ", the target's " +
+                             format_name(cfg_.experts_format) + ": the MTP layer runs on the target's expert kernels, so they must match "
                              "(--mtp self, or a drafter baked like the target)");
   if (cfg_.fp8_experts()) pack_mtp_experts_fp8(ck, cfg_, ms_.shape.spans, opt_.threads, strides, host);
+  else if (cfg_.int8_experts()) pack_mtp_experts_i8(ck, cfg_, ms_.shape.spans, opt_.threads, strides, host);
   else parallel_for_n(E, opt_.threads, [&](int e) {
     W4Rows m[3];
     const char *proj[3] = {"gate_proj", "up_proj", "down_proj"};
@@ -453,9 +479,9 @@ void Model::load_mtp(const std::string &dir) {
     model::DenseSpec sp;
     sp.name = "lm_head.weight";
     sp.split = model::DenseSpec::Split::rows;
-    // as the target's lm_head (DeployParams' default dense bytes). Engine (mtp_head_w4): int4 - the target
-    // directory's GPTQ rows (`lm_head.qweight`, xenithium-bake head4-calib) when it has them, else RTN at load
-    sp.store = model::DenseSpec::Store::i8;
+    // as the target's lm_head (opt_.dense_bytes). Engine (mtp_head_w4): int4 - the target
+    // directory's GPTQ rows (`lm_head.qweight`, blueshift-bake head4-calib) when it has them, else RTN at load
+    sp.store = opt_.dense_bytes == 1 ? model::DenseSpec::Store::i8 : model::DenseSpec::Store::bf16;
     if (opt_.mtp_head_w4) {
       if (ck_.find("lm_head.qweight")) {
         sp.name = "lm_head.qweight";
@@ -668,7 +694,10 @@ void Model::mtp_submit(int pass, int rows, const std::vector<const bf16 *> &hidd
     embed_rows(q, c, ids[static_cast<size_t>(c)], rows, 1, X.e);  // a prompt's next token may be an image row
     k::mtp_front_norm(q, H, S, rows, X.e, hidden[static_cast<size_t>(c)], X.norm_e, X.norm_h, hs_.shape.eps, X.en, X.hn);
     k::dense_gemm(q, rows, X.en, X.fe, X.fe_y);
-    for (int r = 0; r < rows; ++r) k::dense_gemm_m4(q, X.hn + static_cast<size_t>(r) * W, X.fh, X.fh_y + static_cast<size_t>(r) * W);
+    for (int r0 = 0; r0 < rows; r0 += k::kStepRows64 / S) {
+      const int rn = std::min(rows - r0, k::kStepRows64 / S);
+      k::dense_gemm(q, rn * S, X.hn + static_cast<size_t>(r0) * W, X.fh, X.fh_y + static_cast<size_t>(r0) * W);
+    }
     k::mtp_front_add(q, H, S, rows, X.fe_y, X.fh_y, X.st.res[X.st.cur ^ 1]);
     X.st.cur ^= 1;
     k::hc_mixer(q, hs_.shape, rows, X.st, nullptr, X.attn, head_->scratch(c), K.xa);

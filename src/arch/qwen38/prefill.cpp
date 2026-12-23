@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Xenithium · qwen38 prefill: a prompt's tokens through the model LAYER-MAJOR, in chunks.
 //
 // Within a chunk of m rows (positions pos .. pos + m - 1), layer l runs on every row before layer
@@ -30,6 +31,7 @@
 #include "xenithium/kernels/head/head.hpp"
 #include "xenithium/kernels/head/logprob.hpp"
 #include "xenithium/kernels/gemm/pf_dense.hpp"
+#include "xenithium/kernels/gemm/w4a16_gemm.hpp"
 #include "xenithium/rt/card.hpp"  // launch_profile (the stamps' clock)
 #include "model_internal.hpp"
 #include "steer.hpp"
@@ -114,7 +116,8 @@ bool Model::prefill_advance(int layers) {
 }
 
 void Model::prefill_abort() {
-  if (pf_run_) seqs_[static_cast<size_t>(pf_run_->slot)].broken = true;  // never resumed live
+  if (pf_run_)
+    for (const PfRun::Seg &g : pf_run_->segs) seqs_[static_cast<size_t>(g.slot)].broken = true;  // never resumed live
   pf_run_.reset();
 }
 
@@ -187,6 +190,62 @@ StampClock stamp_clock(double event_ns, uint64_t tick0, uint64_t tick1, double n
 }
 }  // namespace
 
+// ---- a prefill call for several slots -------------------------------------------------------------------------------
+// The segments' rows sit back to back in the chunk buffers. What is per row runs once over all of them (the mixers, the
+// GDN projections, the MoE, the card sums, the n-gram gate); what a sequence owns runs per segment on its rows, with its
+// own slice records (position, slot, parity): pf_gdn_segs, pf_qsa_segs, the n-gram conv, the drafter's context.
+int Model::prefill_merge_rows() const {
+  // the diagnostics read a one-slot call; the MTP layer's pass 1 and four cards' lanes know one slot
+  const bool diagnostic = pf_trace_ || calib_cap_ || calib_hook_ || pf_lp_ || pf_prof_env() != nullptr;
+  if (nc_ > 2 || mtp_ || !ms_.shape.tp || diagnostic || steer_) return 0;  // (steering reads one prompt's last row)
+  // from pf_dense_onednn() rows the dense GEMMs take another route (not the same bits): a segment's own call is below it
+  const int onednn = k::pf_dense_onednn();
+  return onednn > 0 ? std::min(opt_.prefill_chunk, onednn - 1) : opt_.prefill_chunk;
+}
+
+int Model::prefill_merge_max() const {
+  return prefill_merge_rows() > 0 ? std::min({kPfMergeMax, step_rows_cap(), head_->buf_rows()}) : 1;  // a head row each
+}
+
+bool Model::prefill_mergeable(int slot, const int32_t *tokens, int n) const {
+  if (slot < 0 || slot >= slots() || !tokens || n < 1 || n > std::min(kPfMergeSegMax, prefill_merge_rows())) return false;
+  const Seq &sq = seqs_[static_cast<size_t>(slot)];
+  if (!live_ok(slot) || sq.pos + n > cap_) return false;
+  if (mrope_on_)  // a first block that opens on an image row needs composed rope rows (pf_mrope_rows): its own call
+    for (int64_t j = 1; j <= sq.pos % k::kQsaCompress; ++j)
+      if (const MropeState::Thw v = sq.mrope.before(sq.pos - j); v[1] != v[0] || v[2] != v[0]) return false;
+  return std::all_of(tokens, tokens + n, [&](int32_t t) { return t >= 0 && t < cfg_.vocab; });  // (images: their own call)
+}
+
+void Model::prefill_begin(std::span<const PrefillSeg> segs) {
+  if (pf_run_) throw std::logic_error("qwen38 model: prefill_begin while a split prefill call is pending");
+  if (segs.empty()) throw std::invalid_argument("qwen38 model: prefill_begin of no segments");
+  if (segs.size() == 1) {
+    use_slot(segs[0].slot);
+    return prefill_begin(segs[0].tokens, segs[0].n);
+  }
+  if (segs.size() > static_cast<size_t>(prefill_merge_max()))
+    throw std::invalid_argument("qwen38 model: " + std::to_string(segs.size()) + " segments in one prefill call (at most " + std::to_string(prefill_merge_max()) + ")");
+  int rows = 0;  // the segments but the last as whole slices
+  for (size_t i = 0; i < segs.size(); ++i) {
+    const PrefillSeg &s = segs[i];
+    if (!prefill_mergeable(s.slot, s.tokens, s.n))
+      throw std::invalid_argument("qwen38 model: slot " + std::to_string(s.slot) + "'s " + std::to_string(s.n) + " rows cannot share a prefill call (prefill_mergeable)");
+    for (size_t j = 0; j < i; ++j)
+      if (segs[j].slot == s.slot) throw std::invalid_argument("qwen38 model: slot " + std::to_string(s.slot) + " twice in one prefill call");
+    rows = (rows + kPfMergeAlign - 1) / kPfMergeAlign * kPfMergeAlign + s.n;
+  }
+  if (rows > prefill_merge_rows())
+    throw std::invalid_argument("qwen38 model: " + std::to_string(rows) + " rows in one prefill call (at most " + std::to_string(prefill_merge_rows()) + ")");
+  pf_start(segs, 0, {}, -1);
+}
+
+int Model::prefill_head_row(int slot) const {
+  for (const auto &[s, row] : pf_heads_)
+    if (s == slot) return row;
+  throw std::logic_error("qwen38 model: slot " + std::to_string(slot) + " had no rows in the last prefill call");
+}
+
 void Model::pf_mark(int i) {
   PfRun &R = *pf_run_;
   if (pf_dprof()) R.dmarks.push_back({i, fab_.compute(0).ext_oneapi_submit_barrier()});
@@ -224,23 +283,35 @@ void Model::pf_tr(const std::string &name, const bf16 *dev, int width) {
 }
 
 void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after) {
-  kv_need(slot_, seqs_[static_cast<size_t>(slot_)].pos + m);  // the chunk's KV pages (target + drafter)
+  const PrefillSeg one{.slot = slot_, .tokens = tokens, .n = m};
+  pf_start(std::span<const PrefillSeg>(&one, 1), row_base, on_rows, next_after);
+}
+
+void Model::pf_start(std::span<const PrefillSeg> segs, int row_base, const std::function<void(int, int)> &on_rows, int32_t next_after) {
+  // the chunk's KV pages (target + drafter), every slot's before anything of the call starts (a full pool throws)
+  for (const PrefillSeg &s : segs) kv_need(s.slot, seqs_[static_cast<size_t>(s.slot)].pos + s.n);
+  pf_heads_.clear();
   pf_run_ = std::make_unique<PfRun>();
   PfRun &R = *pf_run_;
-  R.tokens.assign(tokens, tokens + m);
-  R.m = m;
+  for (const PrefillSeg &s : segs) {
+    const Seq &seq = seqs_[static_cast<size_t>(s.slot)];
+    R.segs.push_back({.slot = s.slot, .row0 = R.m, .m = s.n, .w0 = R.slices, .pos0 = seq.pos, .gp0 = seq.gdn_par});
+    R.tokens.insert(R.tokens.end(), s.tokens, s.tokens + s.n);
+    R.m += s.n;
+    R.slices += (s.n + 3) / 4;
+  }
+  const int m = R.m;
   R.row_base = row_base;
-  R.slices = (m + 3) / 4;
   R.next_after = next_after;
   R.on_rows = on_rows;
-  // The chunk runs on the current slot: its state pointers are chosen here on the host (a prefill is
-  // never recorded), and the slice records name the slot for the kernels that read it on the device.
-  R.slot = slot_;
-  Seq &sq = seqs_[static_cast<size_t>(R.slot)];
-  R.pos0 = sq.pos;
-  R.gp0 = sq.gdn_par;  // the slot's GDN parity: its previous step wrote window / log [gp0 ^ 1]
-  R.mr_rows = pf_mrope_rows(R, sq);  // M-RoPE: the rows' deltas (records below) and composed rows
-  if (const int lanes = pf_lane_count(m); lanes > 0) {  // the rows by owner, in lanes
+  // Each segment runs on its own slot: the slice records name it for the kernels that read it on the device. The
+  // first segment's slot, position and GDN parity (its previous step wrote window / log [gp0 ^ 1]) are the call's.
+  R.slot = R.segs[0].slot;
+  const Seq &sq = seqs_[static_cast<size_t>(R.slot)];
+  R.pos0 = R.segs[0].pos0;
+  R.gp0 = R.segs[0].gp0;
+  R.mr_rows = R.segs.size() == 1 && pf_mrope_rows(R, sq);  // M-RoPE: the rows' deltas (records below) and composed rows
+  if (const int lanes = R.segs.size() == 1 ? pf_lane_count(m) : 0; lanes > 0) {  // the rows by owner, in lanes
     // A lane ends where a call may end and keep every bit: at a position that is a multiple of kPfLaneAlign, at least
     // kPfOwnerMinRows rows from the lane's start and from the call's end (a live resume's call starts at any position,
     // so the cuts are placed by position, not by row).
@@ -268,7 +339,7 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
       const int c = static_cast<int>(&card - cards_.data());
       return card->pf.moe.blk && card->pf.moe.blk_n && k::moe_rows_blk8_shape(ms_.shape_of(c));
     };
-    R.moe_routed = opt_.prefill_moe_a8 && std::ranges::all_of(cards_, runs_w4a8_blocks);
+    R.moe_routed = opt_.prefill_moe_a8 && !ms_.shape.w8() && std::ranges::all_of(cards_, runs_w4a8_blocks);
     R.gdn_owner = K0.pf.gx_q != nullptr;
   }
   const int32_t *tk = R.tokens.data();
@@ -278,20 +349,22 @@ void Model::pf_start(const int32_t *tokens, int m, int row_base, const std::func
   // gather per sample).
   R.ple_rows_due = !pf_skip_ple_;
   if (R.ple_rows_due && ple_tab_ && opt_.ple_read_ahead) {  // this call's own rows, read while the layers before the block run
-    kernels::PleContext ctx = sq.ple_ctx;  // a copy: pf_ple_rows advances the slot's own
-    const std::vector<int64_t> ids = ple_row_ids(tokens, m, ctx);
+    const std::vector<int64_t> ids = pf_ple_ids(false);
     if (!ple_tab_->ahead_queued(ids.data(), m)) ple_tab_->read_ahead(ids.data(), m, true);
   }
   // Slice records (rows.hpp): position of the slice's row 0, the GDN accept count (the previous
-  // slice's rows), the slot.
+  // slice's rows), the slot. A segment's slices start at its own row 0.
   pf_words_.assign(static_cast<size_t>(R.slices) * k::kSegRec, 0);
-  for (int s = 0; s < R.slices; ++s) {
-    int32_t *w = pf_words_.data() + static_cast<size_t>(s) * k::kSegRec;
-    w[k::kSegPos] = static_cast<int32_t>(R.pos0 + 4 * s);
-    w[k::kSegRope] = static_cast<int32_t>(sq.rope_delta + R.mr_delta_at(4 * s, sq.mrope.delta));  // its YaRN tier + M-RoPE delta (qsa.hpp)
-    w[k::kSegAccept] = s == 0 ? sq.last_rows : 4;
-    w[k::kSegParity] = sq.gdn_par;
-    w[k::kSegSlot] = R.slot;
+  for (const PfRun::Seg &g : R.segs) {
+    const Seq &seq = seqs_[static_cast<size_t>(g.slot)];
+    for (int s = 0; s < (g.m + 3) / 4; ++s) {
+      int32_t *w = pf_words_.data() + static_cast<size_t>(g.w0 + s) * k::kSegRec;
+      w[k::kSegPos] = static_cast<int32_t>(g.pos0 + 4 * s);
+      w[k::kSegRope] = static_cast<int32_t>(seq.rope_delta + R.mr_delta_at(4 * s, seq.mrope.delta));  // its YaRN tier + M-RoPE delta (qsa.hpp)
+      w[k::kSegAccept] = s == 0 ? seq.last_rows : 4;
+      w[k::kSegParity] = g.gp0;
+      w[k::kSegSlot] = g.slot;
+    }
   }
   // Each lane's slice records, from the lane's own first row (the lanes' GDN / QSA calls read these; the call's records
   // above stay as they are for the drafter's pass): a later lane starts as a next call would, with nothing pending to
@@ -490,6 +563,19 @@ RowRange lane_own_rows(const k::PairSplit &split, int card, int r0, int m) {
 }
 }  // namespace
 
+// The pending call's n-gram table rows, each segment's from its own slot's context.
+std::vector<int64_t> Model::pf_ple_ids(bool commit) {
+  const PfRun &R = *pf_run_;
+  std::vector<int64_t> all;
+  for (const PfRun::Seg &g : R.segs) {
+    kernels::PleContext &own = seqs_[static_cast<size_t>(g.slot)].ple_ctx;
+    kernels::PleContext copy = own;
+    const std::vector<int64_t> ids = ple_row_ids(R.tokens.data() + g.row0, g.m, commit ? own : copy);
+    all.insert(all.end(), ids.begin(), ids.end());
+  }
+  return all;
+}
+
 // The pending call's PLE rows on the host, once: the n-gram context advances past the chunk (committed). Called where the
 // PLE layer's launches (or a graph that holds them) are next: pf_start's host work then overlaps layer 0's device time
 // (6-6.5 ms a 4,096-row call: the ids, the table read, the dequant into the pinned pf_ple_).
@@ -498,8 +584,7 @@ void Model::pf_ple_rows() {
   if (!R.ple_rows_due) return;
   R.ple_rows_due = false;
   const int m = R.m;
-  Seq &sq = seqs_[static_cast<size_t>(R.slot)];
-  const std::vector<int64_t> ids = ple_row_ids(R.tokens.data(), m, sq.ple_ctx);
+  const std::vector<int64_t> ids = pf_ple_ids(true);
   std::vector<uint8_t> codes(ids.size() * ple_tab_->row_bytes());
   // the rows the previous call's hint read ahead (prefill_ahead), when they are this call's; else read now
   static const bool log = util::env_flag("XEN_PF_LOG");
@@ -784,14 +869,25 @@ void Model::pf_lane_attention(int lane, int layer) {
     R.split_span.push_back(span);
   }
   k::PairSplitSend send[kMaxCards];
+  k::PairRowsWire pws[kMaxCards];
+  k::QsaRowsScratch qscs[kMaxCards];
+  std::function<void(const sycl::event *)> between[kMaxCards];  // (sel_owner) card c's share of its selection
+  auto qsa_call = [&](int c, k::QsaRowsPart part) {
+    Card &K = *cards_[static_cast<size_t>(c)];
+    const int32_t *words = K.pf.lane_words + static_cast<size_t>(ln.w0) * k::kSegRec;  // the lane's first slice record
+    qscs[c].call_part = part;
+    k::qsa_rows(fab_.compute(c), qs_.shape_of(c), ln.m, K.pf.xa + at, qs_.w[c][layer], K.qc[static_cast<size_t>(layer)], K.rope, words, k::kSegRec,
+                R.pos0 + ln.r0, K.qsc, qscs[c], wire_of(pws[c]), pf_pair_parity_, K.pf.ya + at);
+  };
   for (int c = 0; c < nc_; ++c) {
     Card &K = *cards_[static_cast<size_t>(c)];
-    k::PairRowsWire pw = K.pf.pw;
+    k::PairRowsWire &pw = pws[c];
+    pw = K.pf.pw;
     pw.split = true;
     send[c] = {&*K.pf.side, &K.pf.lane[lane], ln.pend_seq};
     pw.send = &send[c];
-    const int32_t *words = K.pf.lane_words + static_cast<size_t>(ln.w0) * k::kSegRec;  // the lane's first slice record
     if (!cfg_.full_attention[layer]) {
+      const int32_t *words = K.pf.lane_words + static_cast<size_t>(ln.w0) * k::kSegRec;  // the lane's first slice record
       // GDN over the lane: replays the previous step's pending rows (the call's first lane only), commits through its last row
       const k::GdnState &g = K.gst[static_cast<size_t>(layer)];
       k::GdnRowsState rs;
@@ -813,7 +909,8 @@ void Model::pf_lane_attention(int lane, int layer) {
       }
       k::gdn_rows(fab_.compute(c), gs_.shape_of(c), ln.m, K.pf.xa + at, gs_.w[c][layer], rs, sc, wire_of(pw), pf_pair_parity_, K.pf.ya + at);
     } else {
-      k::QsaRowsScratch sc = K.pf.qsa;
+      k::QsaRowsScratch &sc = qscs[c];
+      sc = K.pf.qsa;
       if (R.mr_rows) sc.rope_rows = K.pf.mrope_rows + static_cast<size_t>(kMrLead + ln.r0) * k::kQsaRopeRow;  // the lane's rows
       sc.partial += at;
       sc.trace = stage_trace(fab_, c, R.qsa_trace);
@@ -825,7 +922,6 @@ void Model::pf_lane_attention(int lane, int layer) {
         sc.pair.peer_inbox += pw0;  // (rows_max stays the parities' stride; the lane's rows end inside it)
         sc.pair_parity = pf_kv_parity_;
       }
-      std::function<void(const sycl::event *)> between;
       if (sel_owner) {
         // the lane's rows of sel / sel_n (a peer's share lands there while this card may still read the lane before)
         const size_t sel_at = static_cast<size_t>(ln.r0);
@@ -834,20 +930,30 @@ void Model::pf_lane_attention(int lane, int layer) {
         const RowRange own = lane_own_rows(K.pf.lane[lane], c, 0, ln.m);
         sc.sel_lo = own.lo / k::kQsaRows * k::kQsaRows;
         sc.sel_hi = std::min(ln.m, (own.hi + k::kQsaRows - 1) / k::kQsaRows * k::kQsaRows);
-        between = [this, c, lane, sel_at, sel_seq, m = ln.m, wait_span = sel_span[c]](const sycl::event *after) {
+        between[c] = [this, c, lane, sel_at, sel_seq, m = ln.m](const sycl::event *after) {
           Card &Kc = *cards_[static_cast<size_t>(c)];
           const PfShared sets[] = {pf_shared([&](Card &X) { return X.pf.qsa.sel + sel_at * k::kQsaTopBlocks; }, k::kQsaTopBlocks * sizeof(int32_t)),
                                    pf_shared([&](Card &X) { return X.pf.qsa.sel_n + sel_at; }, sizeof(int32_t))};
           const k::SplitShare shares[] = {{sets[0].bufs, sets[0].row_bytes}, {sets[1].bufs, sets[1].row_bytes}};
           k::pair_split_share(fab_.compute(c), &*Kc.pf.side, c, m, shares, Kc.pf.sel[lane], sel_seq, after);
-          k::PairSplit selected = Kc.pf.sel[lane];
-          if (wait_span) selected.wait_span = wait_span;
-          k::pair_split_wait(fab_.compute(c), selected, sel_seq);
         };
-        sc.between = &between;
+        sc.between = &between[c];
       }
-      k::qsa_rows(fab_.compute(c), qs_.shape_of(c), ln.m, K.pf.xa + at, qs_.w[c][layer], K.qc[static_cast<size_t>(layer)], K.rope, words, k::kSegRec,
-                  R.pos0 + ln.r0, K.qsc, sc, wire_of(pw), pf_pair_parity_, K.pf.ya + at);
+    }
+  }
+  if (cfg_.full_attention[layer]) {
+    // With the owner selection, every card's share is queued before any card's wait for the others' rows
+    // (qsa_rows_call_order: select on every card, then wait + rest on every card).
+    k::QsaRowsCall calls[2 * kMaxCards];
+    const int n_calls = k::qsa_rows_call_order(nc_, sel_owner, calls);
+    for (int i = 0; i < n_calls; ++i) {
+      const int c = calls[i].card;
+      if (calls[i].part == k::QsaRowsPart::rest) {
+        k::PairSplit selected = cards_[static_cast<size_t>(c)]->pf.sel[lane];
+        if (sel_span[c]) selected.wait_span = sel_span[c];
+        k::pair_split_wait(fab_.compute(c), selected, sel_seq);
+      }
+      qsa_call(c, calls[i].part);
     }
   }
   pf_pair_parity_ ^= 1;
@@ -1087,6 +1193,60 @@ void Model::pf_fetch_some(size_t bytes, int must, int last) {
   }
 }
 
+// A GDN layer of a call for several slots on card c: the qkvz projection over every row (fp32: gdn_rows' readers round
+// it as the bf16 store does), the core per segment on its slot's state, the out projection and the card sum over every
+// row. pw.send set: the peer's rows go as gdn_rows sends them.
+sycl::event Model::pf_gdn_segs(int c, int layer, const k::PairRowsWire &pw) {
+  const PfRun &R = *pf_run_;
+  auto &q = fab_.compute(c);
+  Card &K = *cards_[static_cast<size_t>(c)];
+  const k::GdnShape s = gs_.shape_of(c);
+  const k::GdnWeights &w = gs_.w[c][layer];
+  const k::GdnRowsScratch &sc = K.pf.gdn;
+  const int H = cfg_.hidden, ldy = w.qkvz.n;
+  if (w.qkvz4.w) k::w4a16_gemm_pf(q, R.m, K.pf.xa, H, w.qkvz4.w, w.qkvz4.scales, sc.yq, ldy, w.qkvz4.n, H);
+  else k::pf_dense(q, R.m, w.qkvz, K.pf.xa, H, k::PfOut{sc.yq, nullptr, ldy}, sc.a8.on());
+  for (const PfRun::Seg &g : R.segs) {
+    const size_t row0 = static_cast<size_t>(g.row0);
+    k::GdnRowsState rs;
+    rs.rec = K.pf.words + static_cast<size_t>(g.w0) * k::kSegRec;
+    rs.bufs = K.gst[static_cast<size_t>(layer)];
+    rs.accept = rs.rec + k::kSegAccept;
+    rs.pos = opt_.gdn_scan ? static_cast<int>(g.pos0) : -1;
+    k::GdnRowsScratch own = sc;  // the segment's rows of the projection and the core's output; the rest in turn
+    own.yq += row0 * ldy;
+    own.y += row0 * s.val_w();
+    own.qkvz_ready = true;
+    own.out_later = true;
+    k::gdn_rows(q, s, g.m, K.pf.xa + row0 * H, w, rs, own, wire_of(pw), pf_pair_parity_, K.pf.ya + row0 * H);
+  }
+  return k::gdn_rows_out(q, s, R.m, w, sc, wire_of(pw), pf_pair_parity_, K.pf.ya).send;
+}
+
+// A QSA layer of a call for several slots: qsa_rows per segment. split: the partials stay for one pf_split_sum over
+// every row; else each segment's card sum runs on the pair wire. The wire parities alternate per segment; pf_layers
+// flips them behind the last one, as behind a one-slot call.
+void Model::pf_qsa_segs(int layer, bool split) {
+  const PfRun &R = *pf_run_;
+  for (const PfRun::Seg &g : R.segs) {
+    if (g.row0 > 0) {
+      pf_pair_parity_ ^= 1;
+      pf_kv_parity_ ^= 1;
+    }
+    const size_t at = static_cast<size_t>(g.row0) * cfg_.hidden;
+    for (int c = 0; c < nc_; ++c) {
+      Card &K = *cards_[static_cast<size_t>(c)];
+      k::PairRowsWire pw = K.pf.pw;
+      pw.split = split;
+      k::QsaRowsScratch rs = K.pf.qsa;
+      rs.partial += at;
+      rs.pair_parity = pf_kv_parity_;
+      k::qsa_rows(fab_.compute(c), qs_.shape_of(c), g.m, K.pf.xa + at, qs_.w[c][layer], K.qc[static_cast<size_t>(layer)], K.rope,
+                  K.pf.words + static_cast<size_t>(g.w0) * k::kSegRec, k::kSegRec, g.pos0, K.qsc, rs, wire_of(pw), pf_pair_parity_, K.pf.ya + at);
+    }
+  }
+}
+
 void Model::pf_layers(int count) {
   PfRun &R = *pf_run_;
   if (!R.lanes.empty()) {
@@ -1132,7 +1292,20 @@ void Model::pf_layers(int count) {
         }
         if (steer_ && steer_->routes_at(l)) steer_->submit_route_row(q, st.residual(), m - 1);
         // the position and the slot's ring from slice 0's record (a recorded call replays at any position, any slot)
-        k::ple_rows(q, ps_.shape, m, pos0, reinterpret_cast<const bf16 *>(pf_ple_), ps_.w[c], K.ple_st, K.pf.ple, st.residual(), K.pf.words);
+        const bf16 *emb = reinterpret_cast<const bf16 *>(pf_ple_);
+        if (R.segs.size() == 1) {
+          k::ple_rows(q, ps_.shape, m, pos0, emb, ps_.w[c], K.ple_st, K.pf.ple, st.residual(), K.pf.words);
+        } else {  // the same launches: the gate over every row, then each segment's conv on its own ring
+          k::ple_rows_gate(q, ps_.shape, 0, m, emb, ps_.w[c], K.pf.ple, st.residual());
+          for (const PfRun::Seg &g : R.segs) {
+            const size_t at = static_cast<size_t>(g.row0) * ps_.shape.width();
+            k::PleRowsScratch sc = K.pf.ple;
+            sc.x += at;
+            sc.gated += at;
+            k::ple_rows_conv(q, ps_.shape, 0, g.m, g.m, g.pos0, ps_.w[c], K.ple_st, sc, st.residual() + at, true,
+                             K.pf.words + static_cast<size_t>(g.w0) * k::kSegRec);
+          }
+        }
       }
     }
     if (l == ps_.layer) pf_mark(1);
@@ -1180,6 +1353,10 @@ void Model::pf_layers(int count) {
           send[c] = {&*K.pf.side, &K.pf.split, k::pair_split_next_seq(pf_split_seq_)};
           pw.send = &send[c];
         }
+        if (R.segs.size() > 1) {
+          sent[c] = pf_gdn_segs(c, l, pw);
+          continue;
+        }
         k::GdnRowsScratch gsc = K.pf.gdn;
         gsc.trace = stage_trace(fab_, c, R.gdn_trace);
         sent[c] = k::gdn_rows(fab_.compute(c), gs_.shape_of(c), m, K.pf.xa, gs_.w[c][l], rs, gsc, wire_of(pw), pf_pair_parity_, K.pf.ya).send;
@@ -1189,7 +1366,9 @@ void Model::pf_layers(int count) {
       pf_pair_parity_ ^= 1;
     } else {
       // QSA over the chunk: projections + two-card sum, prep, then 64-row batches of the middle
-      for (int c = 0; c < nc_; ++c) {
+      const bool one_seg = R.segs.size() == 1, qsa_sent = send_ok && one_seg;
+      if (!one_seg) pf_qsa_segs(l, split);
+      for (int c = 0; c < nc_ && one_seg; ++c) {
         Card &K = *cards_[static_cast<size_t>(c)];
         k::PairRowsWire pw = K.pf.pw;
         pw.split = split;
@@ -1205,7 +1384,7 @@ void Model::pf_layers(int count) {
         sent[c] = k::qsa_rows(fab_.compute(c), qs_.shape_of(c), m, K.pf.xa, qs_.w[c][l], K.qc[static_cast<size_t>(l)], K.rope, K.pf.words, k::kSegRec, pos0, K.qsc,
                     qrs, wire_of(pw), pf_pair_parity_, K.pf.ya, R.qsa_bound).send;
       }
-      if (split) pf_split_sum([&](Card &K) { return K.pf.qsa.partial; }, [&](Card &K) { return K.pf.ya; }, false, 1, send_ok ? sent : nullptr);
+      if (split) pf_split_sum([&](Card &K) { return K.pf.qsa.partial; }, [&](Card &K) { return K.pf.ya; }, false, 1, qsa_sent ? sent : nullptr);
       if (R.fetch) pf_fetch_some(pf_fetch_gap(l, 2), l, fetch_last);
       pf_pair_parity_ ^= 1;
       pf_kv_parity_ ^= 1;
@@ -1307,6 +1486,7 @@ std::optional<Model::PfGraphKey> Model::pf_graph_key(int count) const {
   const PfRun &R = *pf_run_;
   const bool diagnostic = profiling_ || pf_trace_ || calib_cap_ || calib_hook_ || pf_prof_env() != nullptr;
   if (!opt_.prefill_graphs || diagnostic || R.m >= kPfGraphMaxRows || !R.lanes.empty() || R.fetch || !ms_.shape.tp) return std::nullopt;
+  if (R.segs.size() > 1) return std::nullopt;  // (a call for several slots: its segments' rows are not in the key)
   const k::HcState &st = R.cs[0];
   return PfGraphKey{.rows = R.m,
                     .layer0 = R.l,
@@ -1448,7 +1628,68 @@ void Model::pf_replay_graph(const PfGraphKey &key) {
   ++pf_graphs_replayed_;
 }
 
+// Every row of the pending call into the DFlash drafter's context, per segment (its features need no next token). The
+// chunk's bf16 rows (pf.xa / pf.xm) and pair wire are free after the layers and the head.
+void Model::pf_drafter_context() {
+  std::vector<arch::DFlash::Lend> lend(static_cast<size_t>(nc_));
+  k::PairRowsWire pw[kMaxCards];
+  for (int c = 0; c < nc_; ++c) {
+    Card &K = *cards_[static_cast<size_t>(c)];
+    pw[c] = K.pf.pw;
+    pw[c].split = false;
+    pw[c].send = nullptr;
+    lend[static_cast<size_t>(c)] = {K.pf.xa, K.pf.xm, df_part_[c], df_ykv_[c], wire_of(pw[c])};
+  }
+  for (const PfRun::Seg &g : pf_run_->segs) {
+    dflash_->prefill_ctx(g.m, g.pos0, g.slot, lend, pf_pair_parity_, g.row0);
+    pf_pair_parity_ ^= 1;
+  }
+}
+
+// The end of a call for several slots: one head pass over the segments' last rows (segment i on head row i), the
+// drafter's context and every slot's commit, as pf_finish does them for one slot.
+void Model::pf_finish_segs() {
+  PfRun &R = *pf_run_;
+  slot_ = R.slot;
+  const int H = cfg_.hidden, W = hs_.shape.width(), n = static_cast<int>(R.segs.size());
+  for (int c = 0; c < nc_; ++c) {
+    auto &q = fab_.compute(c);
+    Card &K = *cards_[static_cast<size_t>(c)];
+    const k::HcState &st = R.cs[static_cast<size_t>(c)];
+    k::HcState &hst = head_->state(c);
+    // the chunk's indices, shifted by what decode steps between the call's parts flipped (as pf_finish)
+    hst.cur = st.cur ^ hst.cur ^ R.start_cur[c];
+    hst.lcur = st.lcur ^ hst.lcur ^ R.start_lcur[c];
+    hst.lora_ld = st.lora_ld;
+    const size_t ld = static_cast<size_t>(st.lora_ld);
+    for (int i = 0; i < n; ++i) {
+      const PfRun::Seg &g = R.segs[static_cast<size_t>(i)];
+      const size_t to = static_cast<size_t>(i), from = static_cast<size_t>(g.row0 + g.m - 1);
+      k::copy_by_kernel(q, hst.res[hst.cur] + to * W, st.res[st.cur] + from * W, static_cast<size_t>(W) * 2);
+      k::copy_by_kernel(q, hst.lora[hst.lcur] + to * ld, st.lora[st.lcur] + from * ld, ld * 4);
+      k::copy_by_kernel(q, K.pf.xm + to * H, K.pf.ym + from * H, static_cast<size_t>(H) * 2);  // (xm: free after the layers)
+    }
+  }
+  head_->final_mix(n, per_card([&](int c) { return cards_[static_cast<size_t>(c)]->pf.xm; }));
+  head_->lm_pick(n);
+  head_->wait();
+  if (dflash_) pf_drafter_context();
+  step_parity_ ^= 1;  // the call flips the HC state indices as one step does (pf_finish)
+  for (int i = 0; i < n; ++i) {
+    const PfRun::Seg &g = R.segs[static_cast<size_t>(i)];
+    Seq &sq = seqs_[static_cast<size_t>(g.slot)];
+    sq.gdn_par = g.gp0 ^ 1;
+    if (mrope_on_) sq.mrope.keep_text(sq.pos, g.m);
+    sq.pos += g.m;
+    sq.last_rows = 0;
+    sq.pf_committed = true;
+    pf_heads_.emplace_back(g.slot, i);
+  }
+  pf_run_.reset();
+}
+
 void Model::pf_finish() {
+  if (pf_run_->segs.size() > 1) return pf_finish_segs();
   PfRun &R = *pf_run_;
   slot_ = R.slot;  // the drafter's pass 1 names it (decode steps between the parts do not move it)
   const int H = cfg_.hidden, W = hs_.shape.width();
@@ -1548,19 +1789,8 @@ void Model::pf_finish() {
     mtp_prefill_rows(m, pos0, cs, next);
     pf_mark(6);
   }
-  if (dflash_) {  // every row of the chunk into the drafter's context (its features need no next token);
-    // the chunk's bf16 rows (pf.xa / pf.xm) and pair wire are free after the layers and the head
-    std::vector<arch::DFlash::Lend> lend(static_cast<size_t>(nc_));
-    k::PairRowsWire pw[kMaxCards];
-    for (int c = 0; c < nc_; ++c) {
-      Card &K = *cards_[static_cast<size_t>(c)];
-      pw[c] = K.pf.pw;
-      pw[c].split = false;
-      pw[c].send = nullptr;
-      lend[static_cast<size_t>(c)] = {K.pf.xa, K.pf.xm, df_part_[c], df_ykv_[c], wire_of(pw[c])};
-    }
-    dflash_->prefill_ctx(m, pos0, R.slot, lend, pf_pair_parity_);
-    pf_pair_parity_ ^= 1;
+  if (dflash_) {
+    pf_drafter_context();
     pf_mark(6);
   }
   for (int mc = 0; mc < nc_ && (prof || dprof); ++mc) {
@@ -1750,11 +1980,16 @@ void Model::pf_finish() {
   if (mrope_on_) sq.mrope = R.mr_after;  // the slot's M-RoPE positions with the call's rows
   sq.last_rows = 0;  // every GDN layer committed its rows: the next step replays nothing
   sq.pf_committed = true;  // a snapshot may be taken now
+  pf_heads_ = {{R.slot, (m - 1) % k::kDecodeRows}};  // the head ran on the call's last 4-row slice
   if (steer_ && next_after < 0) steer_->track.prompt_row(R.slot, {steer_->route_pin, static_cast<size_t>(W)});  // (the head's wait is behind)
   pf_run_.reset();
 }
 
 int Model::pf_run_slot() const { return pf_run_ ? pf_run_->slot : -1; }
+
+bool Model::pf_run_has(int slot) const {
+  return pf_run_ && std::any_of(pf_run_->segs.begin(), pf_run_->segs.end(), [&](const PfRun::Seg &g) { return g.slot == slot; });
+}
 
 namespace {
 

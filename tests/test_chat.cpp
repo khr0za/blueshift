@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Host-only gate for qwen38's chat format against the golden
 // (tests/data/chat_golden.json; Qwen4: chat_golden_qwen4.json, its reference encoder's text and token ids):
 // render: every case byte-equal to the golden's prompt, or rejected (with the golden's exact
@@ -553,6 +554,21 @@ int main(int argc, char **argv) {
           "parser(thinking, bool): untyped arguments");
   }
 
+  // Inkling 2: the reply's thinking and text parts, the markers dropped, the same parse at every cut of the stream.
+  {
+    const auto ink = text::open_chat_format("inkling2");
+    if (check(ink != nullptr, "open_chat_format(inkling2)")) {
+      const std::string out =
+          "<|message_model|><|content_thinking|>plan a<b<|end_message|><|message_model|><|content_text|>Hello <world><|end_message|>";
+      bool same = true;
+      for (size_t cut = 1; cut < out.size(); ++cut) {
+        const Parsed r = run_parser(*ink, false, nullptr, out, {cut});
+        same = same && r.reasoning == "plan a<b" && r.content == "Hello <world>";
+      }
+      check(same, "inkling2 parser: thinking and text parts at every cut");
+    }
+  }
+
   // Nanbeige4.3 (arch llama): its template's renders (the parser is the same as above).
   size_t nb_render = 0;
   {
@@ -584,6 +600,103 @@ int main(int argc, char **argv) {
     }
   }
 
+  // The upstream GLM-5.3 template always opens reasoning. The built-in format also
+  // supports an explicit opt-out, which closes the block in the generation prompt.
+  size_t glm_render = 0, glm_parser = 0;
+  {
+    json::Value gl;
+    auto fmt_gl = text::open_chat_format("glm53");
+    if (check(fmt_gl != nullptr, "open_chat_format(glm53)") && load_golden(default_golden("chat_golden_glm53.json"), gl)) {
+      auto named = [](const json::Value &c, const std::string &prefix) {
+        json::Value cc = c;
+        cc.set("name", json::Value::string(prefix + *c.get_string("name")));
+        return cc;
+      };
+      const auto &r = gl.get_array("render")->arr;
+      for (const auto &c : r) {
+        auto native = named(c, "glm53/");
+        const auto *opts = c.get("options");
+        const auto *enable = opts->get("enable_thinking");
+        const auto *generate = opts->get("add_generation_prompt");
+        if (enable && enable->is_bool() && !enable->b && generate && generate->b && c.get_string("prompt"))
+          native.set("prompt", json::Value::string(*c.get_string("prompt") + "</think>"));
+        render_case(*fmt_gl, native);
+      }
+      const auto &pc = gl.get_array("parser")->arr;
+      for (const auto &c : pc) {
+        auto native = named(c, "glm53/");
+        const auto *enable = c.get("enable_thinking");
+        if (enable && enable->is_bool() && !enable->b) native.set("thinking", json::Value::boolean(false));
+        parser_case(*fmt_gl, native);
+      }
+      glm_render = r.size(), glm_parser = pc.size();
+      std::string note;
+      auto jf = text::open_chat_format("glm53", "", default_golden("glm53_chat_template.jinja"), &note);
+      if (check(jf != nullptr, "jinja glm53: " + note)) {
+        for (const auto &c : r) render_case(*jf, named(c, "jinja-glm53/"));
+      }
+    } else {
+      check(false, "chat_golden_glm53.json");
+    }
+  }
+
+  // DeepSeek-V4.1-Flash (arch deepseek41): the Jinja renderer over its template (tests/data/deepseek41_chat_template.jinja)
+  // against llama.cpp's renders, and its DSML parser. It has no built-in renderer.
+  size_t ds_render = 0, ds_parser = 0;
+  {
+    json::Value ds;
+    auto fmt_ds = text::open_chat_format("deepseek41");
+    if (check(fmt_ds != nullptr, "open_chat_format(deepseek41)") && load_golden(default_golden("chat_golden_deepseek41.json"), ds)) {
+      auto named = [](const json::Value &c, const std::string &prefix) {
+        json::Value cc = c;
+        cc.set("name", json::Value::string(prefix + *c.get_string("name")));
+        return cc;
+      };
+      const auto &r = ds.get_array("render")->arr;
+      std::string note;
+      auto jf = text::open_chat_format("deepseek41", "", default_golden("deepseek41_chat_template.jinja"), &note);
+      if (check(jf != nullptr, "jinja deepseek41: " + note)) {
+        for (const auto &c : r) render_case(*jf, named(c, "jinja-deepseek41/"));
+      }
+      const auto &pc = ds.get_array("parser")->arr;
+      for (const auto &c : pc) parser_case(*fmt_ds, named(c, "deepseek41/"));
+      ds_render = r.size(), ds_parser = pc.size();
+    } else {
+      check(false, "chat_golden_deepseek41.json");
+    }
+  }
+
+  // Muse-Glimmer-1.5 (arch muse_glimmer): the Jinja renderer over its template against transformers' renders, and its
+  // recipient / atem parser. It has no built-in renderer.
+  size_t mg_render = 0, mg_parser = 0;
+  {
+    json::Value mg;
+    auto fmt_mg = text::open_chat_format("muse_glimmer");
+    if (check(fmt_mg != nullptr, "open_chat_format(muse_glimmer)") && load_golden(default_golden("chat_golden_muse_glimmer.json"), mg)) {
+      auto named = [](const json::Value &c, const std::string &prefix) {
+        json::Value cc = c;
+        cc.set("name", json::Value::string(prefix + *c.get_string("name")));
+        return cc;
+      };
+      const auto &r = mg.get_array("render")->arr;
+      std::string note;
+      auto jf = text::open_chat_format("muse_glimmer", "", default_golden("muse_glimmer_chat_template.jinja"), &note);
+      if (check(jf != nullptr, "jinja muse_glimmer: " + note)) {
+        for (const auto &c : r) {
+          json::Value cc = named(c, "jinja-muse_glimmer/"), opts = *c.get("options");
+          opts.set("bos_token", json::Value::string("<|begin_of_text|>"));  // from tokenizer_config.json when a folder is served
+          cc.set("options", std::move(opts));
+          render_case(*jf, cc);
+        }
+      }
+      const auto &pc = mg.get_array("parser")->arr;
+      for (const auto &c : pc) parser_case(*fmt_mg, named(c, "muse_glimmer/"));
+      mg_render = r.size(), mg_parser = pc.size();
+    } else {
+      check(false, "chat_golden_muse_glimmer.json");
+    }
+  }
+
   // The Jinja renderer (text/jinja.hpp) over each checkpoint's own template against the same golden renders: the
   // interpreter's gate. A checkpoint that is not on this machine is skipped.
   size_t jinja_cases = 0;
@@ -594,7 +707,8 @@ int main(int argc, char **argv) {
       const char *arch, *dir, *golden;
     } sets[] = {{"qwen38", "qwen38-w4a16", "chat_golden.json"},
                 {"llama", "nanbeige43-33b-int4", "chat_golden_nanbeige.json"},
-                {"flint", "flint-int4", "chat_golden_flint.json"}};
+                {"flint", "flint-int4", "chat_golden_flint.json"},
+                {"muse_glimmer", "Muse-Glimmer-1.5-30B-Uncensored", "chat_golden_muse_glimmer.json"}};
     for (const auto &st : sets) {
       const std::string dir = models + "/" + st.dir;
       std::ifstream probe(dir + "/tokenizer_config.json");
@@ -687,23 +801,25 @@ int main(int argc, char **argv) {
     run_parse("Hello[TOOL_CALLS]web_search[ARGS]{\"query\": \"x\"}", true, true, r1, c1, tc1);
     check(tc1.empty() && c1 == "Hello", "mistral_v15: tool_choice none drops calls");
 
-    // Multi-turn render with assistant tool_calls + tool result
-    json::Value msgs;
-    json::parse(R"([
-      {"role":"user","content":"Search news"},
-      {"role":"assistant","content":"","tool_calls":[{"id":"c1","type":"function","function":{"name":"web_search","arguments":"{\"query\":\"news\"}"}}]},
-      {"role":"tool","tool_call_id":"c1","content":"{\"hits\":[]}"}
-    ])", msgs);
-    std::string rendered, rerr;
-    text::ChatOptions opt;
-    check(mf->render(msgs, &tools, opt, rendered, rerr) &&
-              rendered.find("[TOOL_CALLS]web_search[ARGS]{\"query\":\"news\"}</s>[TOOL_RESULTS]{\"hits\":[]}[/TOOL_RESULTS]") != std::string::npos,
-          "mistral_v15: multi-turn assistant tool_calls + tool result render");
+    // The prompts of mistral-common 1.13.1 (tekken v15) for OpenAI chats: tools, calls, results, thoughts, messages in a row
+    std::ifstream in(default_golden("chat_golden_nemochonk.json"));
+    const std::string raw((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    json::Value cases;
+    check(json::parse(raw, cases) && cases.is_array() && !cases.arr.empty(), "chat_golden_nemochonk.json");
+    for (const json::Value &c : cases.arr) {
+      std::string rendered, rerr;
+      text::ChatOptions opt;
+      opt.reasoning_effort = c.get("reasoning_effort");
+      const bool same = mf->render(*c.get("messages"), c.get("tools"), opt, rendered, rerr) && rendered == *c.get_string("prompt");
+      check(same, "mistral_v15: " + *c.get_string("name"));
+      if (!same) std::printf("  want %s\n  got  %s %s\n", c.get_string("prompt")->c_str(), rendered.c_str(), rerr.c_str());
+    }
   }
 
   std::printf("chat: %zu render cases, %zu parser cases, %d leading-whitespace deviations; nanbeige43 %zu render cases; flint %zu render, %zu parser; "
-              "jinja %zu render cases\n",
-              render.size(), parser.size(), g_deviations, nb_render, fl_render, fl_parser, jinja_cases);
+              "glm53 %zu render (+ jinja), %zu parser; deepseek41 %zu jinja render, %zu parser; muse_glimmer %zu jinja render, %zu parser; jinja %zu render cases\n",
+              render.size(), parser.size(), g_deviations, nb_render, fl_render, fl_parser, glm_render, glm_parser, ds_render, ds_parser,
+              mg_render, mg_parser, jinja_cases);
   std::printf("chat: %d tool-call recovery cases\n", g_recovery);
   std::printf("chat: qwen4 %zu render cases (%zu with ids), %zu parser cases; its Jinja template %zu of %zu renders identical\n", q4.render, q4.ids,
               q4.parser, q4.jinja_same, q4.jinja);

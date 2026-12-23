@@ -1,3 +1,4 @@
+// Changed by khr0za.
 // Kernel gate: every kernel bit-exact against its CPU reference.
 // Carried kernels: the int8 DPAS tile, the int8 W8A8 M=4 GEMM (every split-K), the int4
 // W4A16 M=4 GEMM (every split-K) and its gate|up packer.
@@ -129,20 +130,21 @@ void test_dense_i2(xenithium::Device &dev) {
   struct Shape { int n, k; };
   for (const Shape s : {Shape{1280, 2560}, Shape{16, 128}, Shape{2048, 1024}, Shape{124160, 2560}}) {  // + the draft head's per-card slice
     std::mt19937 rng(1700 + s.n + s.k);
-    std::vector<float> xf(8 * static_cast<size_t>(s.k));
-    std::vector<bf16> x(xf.size());
-    for (size_t i = 0; i < xf.size(); ++i) {
-      xf[i] = static_cast<float>(static_cast<int>(rng() % 9) - 4);
-      x[i] = bf16(xf[i]);
-    }
+    const int ref_rows = s.n > 4096 ? 8 : 64;  // the head slice repeats 8 reference rows (host time)
+    std::vector<float> xf(static_cast<size_t>(ref_rows) * s.k);
+    std::vector<bf16> x(64 * static_cast<size_t>(s.k));
+    for (auto &v : xf) v = static_cast<float>(static_cast<int>(rng() % 9) - 4);
+    for (size_t i = 0; i < x.size(); ++i) x[i] = bf16(xf[i % xf.size()]);
     const int G = s.k / 128;
     std::vector<uint8_t> codes(static_cast<size_t>(s.n) * s.k), packed(kernels::dense_i2_bytes(s.n, s.k));
     std::vector<float> scale(static_cast<size_t>(G) * s.n);
     for (auto &c : codes) c = static_cast<uint8_t>(rng() % 4);
     for (auto &v : scale) v = std::ldexp(1.f, -static_cast<int>(rng() % 5));
     kernels::pack_dense_i2(codes.data(), s.n, s.k, packed.data());
-    std::vector<double> want(8 * static_cast<size_t>(s.n));
-    kernels::dense_ref_i2(xf.data(), codes.data(), scale.data(), 8, s.n, s.k, want.data());
+    std::vector<double> want(static_cast<size_t>(ref_rows) * s.n);
+    kernels::dense_ref_i2(xf.data(), codes.data(), scale.data(), ref_rows, s.n, s.k, want.data());
+    want.resize(64 * static_cast<size_t>(s.n));
+    for (size_t i = static_cast<size_t>(ref_rows) * s.n; i < want.size(); ++i) want[i] = want[i - static_cast<size_t>(ref_rows) * s.n];
     auto &q = dev.compute();
     auto *dx = dev.alloc<bf16>(x.size(), xenithium::l0::MemKind::Device);
     auto *dw = dev.alloc<uint8_t>(packed.size(), xenithium::l0::MemKind::Device);
@@ -160,13 +162,15 @@ void test_dense_i2(xenithium::Device &dev) {
     std::vector<float> got(want.size());
     for (int ks : {0, 1, 2, 4, 8, 16}) {
       if (ks > G) continue;
-      for (const int m : {1, 2, 3, 4, 8}) {  // 1-3 rows too (the drafter's passes 2-3 run 1 row)
+      for (const int m : {1, 2, 3, 4, 8, 16, 17, 32, 33, 48, 64}) {  // 1-3 rows too (the drafter's passes 2-3 run 1 row)
         if (s.n > 4096 && ks != 0) continue;  // the head slice: the auto split only
         q.fill(dy, -12345.f, got.size()).wait();
         kernels::dense_gemm(q, m, dx, w, dy, ks).wait_and_throw();
         q.memcpy(got.data(), dy, got.size() * 4).wait();
         bool exact = true;
         for (size_t i = 0; i < static_cast<size_t>(m) * s.n && exact; ++i) exact = static_cast<double>(got[i]) == want[i];
+        if (m > 16 && (ks == 1 || kernels::dense_auto_ksplit(s.n, s.k) == 1))  // the one-launch form writes live rows only
+          for (size_t i = static_cast<size_t>(m) * s.n; i < got.size() && exact; ++i) exact = got[i] == -12345.f;
         char what[112];
         std::snprintf(what, sizeof what, "dense int2 M=%d N=%d K=%d ksplit=%d%s bit-exact", m, s.n, s.k, ks ? ks : kernels::dense_auto_ksplit(s.n, s.k),
                       ks ? "" : " (auto)");
@@ -855,6 +859,81 @@ void test_pf_dense_pair(xenithium::Device &dev) {
   }
 }
 
+// PfOut::gate (the shared expert's residual): == a pf_dense call into a scratch and the model's own add kernel
+// (shared_expert_add_subpass, model_group.cpp), bit for bit on every body, with ld > n and the columns past n untouched.
+// The add kernel is the same plain expression, so this also shows that the build contracts it to one fma.
+void test_pf_dense_a8_add(xenithium::Device &dev) {
+  using bf16 = sycl::ext::oneapi::bfloat16;
+  struct Shape { int n, k, m; };
+  // the shared expert's down projection (k % 128 = 32) at a full step, a tail and the direct body; whole 128-k groups at
+  // 4 and 2 tiles; an odd tile count, whose last column block is short
+  const Shape shapes[] = {{5120, 288, 1024}, {5120, 288, 333}, {5120, 288, 30}, {5120, 288, 1}, {4096, 1280, 517}, {1024, 512, 1000}, {80, 512, 100}, {48, 96, 20}};
+  auto &q = dev.compute();
+  char what[200];
+  for (const Shape s : shapes) {
+    const int ld = s.n + 16;
+    std::mt19937 rng(4100 + s.n + s.k + s.m);
+    std::uniform_real_distribution<float> uni(-1.f, 1.f);
+    std::vector<int8_t> codes(static_cast<size_t>(s.n) * s.k), packed(codes.size());
+    std::vector<float> scale(s.n), gate(s.m), y0(static_cast<size_t>(s.m) * ld), want(y0.size()), got(y0.size());
+    std::vector<bf16> x(static_cast<size_t>(s.m) * s.k);
+    for (auto &c : codes) c = static_cast<int8_t>(static_cast<int>(rng() % 255) - 127);
+    for (auto &v : scale) v = 0.01f + 0.001f * uni(rng);
+    for (auto &v : gate) v = uni(rng);
+    for (auto &v : y0) v = 4.f * uni(rng);
+    for (auto &v : x) v = bf16(uni(rng));
+    kernels::pack_dense_i8(codes.data(), s.n, s.k, packed.data());
+    auto *dx = dev.alloc<bf16>(x.size(), xenithium::l0::MemKind::Device);
+    auto *dw = dev.alloc<int8_t>(packed.size(), xenithium::l0::MemKind::Device);
+    auto *ds = dev.alloc<float>(scale.size(), xenithium::l0::MemKind::Device);
+    auto *dg = dev.alloc<float>(gate.size(), xenithium::l0::MemKind::Device);
+    auto *dt = dev.alloc<float>(y0.size(), xenithium::l0::MemKind::Device);
+    auto *dy = dev.alloc<float>(y0.size(), xenithium::l0::MemKind::Device);
+    auto *dq = dev.alloc<int8_t>(x.size(), xenithium::l0::MemKind::Device);
+    auto *dqs = dev.alloc<float>(kernels::pf_a8_scales(s.m, s.k), xenithium::l0::MemKind::Device);
+    q.memcpy(dx, x.data(), x.size() * sizeof(bf16));
+    q.memcpy(dw, packed.data(), packed.size());
+    q.memcpy(ds, scale.data(), scale.size() * 4);
+    q.memcpy(dg, gate.data(), gate.size() * 4);
+    q.memcpy(dy, y0.data(), y0.size() * 4).wait();
+    kernels::DenseWeights w;
+    w.kind = kernels::DenseKind::i8;
+    w.w = dw;
+    w.scale = ds;
+    w.n = s.n;
+    w.k = s.k;
+    const kernels::PfA8 a8{dq, dqs};
+    kernels::pf_dense(q, s.m, w, dx, s.k, kernels::PfOut{dt, nullptr, ld}, &a8);
+    q.parallel_for(sycl::range<1>(static_cast<size_t>(s.m) * s.n), [=, n = s.n](sycl::id<1> id) {
+      const size_t r = id[0] / n, i = r * ld + id[0] % n;
+      float *o = dy + i;
+      *o = dt[i] * dg[r] + *o;
+    }).wait_and_throw();
+    q.memcpy(want.data(), dy, want.size() * 4).wait();
+    for (const int nt : {0, 4, 2, 1, -1}) {
+      if (nt == -1 && s.m > 32) continue;
+      q.memcpy(dy, y0.data(), y0.size() * 4).wait();
+      const kernels::PfOut out{dy, nullptr, ld, dg};
+      (nt == 0 ? kernels::pf_dense(q, s.m, w, dx, s.k, out, &a8) : kernels::pf_dense_tiles(q, s.m, w, dx, s.k, out, nt, &a8)).wait_and_throw();
+      q.memcpy(got.data(), dy, got.size() * 4).wait();
+      size_t diff = 0;
+      for (size_t i = 0; i < want.size(); ++i) diff += std::memcmp(&want[i], &got[i], 4) != 0;
+      std::snprintf(what, sizeof what, "pf_dense W8A8 gated add M=%d N=%d K=%d nt=%d: == pf_dense + the add kernel (%zu words differ)", s.m, s.n, s.k, nt, diff);
+      expect(diff == 0, what);
+    }
+    bool threw = false;
+    try {
+      kernels::pf_dense(q, s.m, w, dx, s.k, kernels::PfOut{dy, nullptr, ld, dg});
+    } catch (const std::invalid_argument &) {
+      threw = true;
+    }
+    expect(threw, "pf_dense: the gated add refuses bf16 activations");
+    for (void *p : {static_cast<void *>(dx), static_cast<void *>(dw), static_cast<void *>(ds), static_cast<void *>(dg), static_cast<void *>(dt),
+                    static_cast<void *>(dy), static_cast<void *>(dq), static_cast<void *>(dqs)})
+      dev.release(p);
+  }
+}
+
 // W8A8 with one activation scale per row (PfA8:row). Lossless data (one +-127 per row, scales 2^-5, power-of-two
 // weight scales): out == float(int sum) x 2^-5 x w_scale bit for bit on every body (4 / 2 / 1 tiles, 2 groups per
 // barrier, the direct 16-row blocks), codes and scales exact. Real data (real-valued activations and column scales, so
@@ -1035,7 +1114,8 @@ void test_pf_dense_a8(xenithium::Device &dev) {
   using bf16 = sycl::ext::oneapi::bfloat16;
   struct Shape { int n, k, m; };
   const Shape shapes[] = {{336, 10240, 300}, {10240, 320, 256}, {8192, 2560, 13}, {8192, 2560, 30}, {2560, 3072, 30},
-                          {1280, 2560, 1031}, {2560, 640, 1},   {5120, 320, 300}, {16, 64, 7},      {48, 96, 20}};
+                          {1280, 2560, 1031}, {2560, 640, 1},   {5120, 320, 300}, {16, 64, 7},      {48, 96, 20},
+                          {1024, 512, 1000}};  // auto takes 2 tiles where 4 would fill half of a B70's thread slots
   auto &q = dev.compute();
   for (const Shape s : shapes) {
     const int lda = s.k + 8, gpr = (s.k + 127) / 128, lds = kernels::pf_a8_ld(s.m);
@@ -2765,6 +2845,7 @@ int run_pass() {
     test_pf_dense_splitk_pipe(dev);
     test_pf_dense_pair(dev);
     test_pf_dense_a8(dev);
+    test_pf_dense_a8_add(dev);
     test_pf_dense_a8_row(dev);
 
     if (loader.size() > 1) {
