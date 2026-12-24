@@ -23,7 +23,7 @@
 <tr><th align="right">1</th><th align="right">16</th></tr>
 <tr><th align="left" colspan="4">4-bit weights, 2 cards</th></tr>
 <tr><td>Qwen4-35B-A3B</td><td align="right">354</td><td align="right"><b>1,085</b></td><td align="right">0.0370</td></tr>
-<tr><td>NemoChonk-Nano-95B</td><td align="right">162</td><td align="right">623*</td><td align="right">0.0028*</td></tr>
+<tr><td>NemoChonk-Nano-95B&nbsp;*</td><td align="right">162</td><td align="right">623</td><td align="right">0.0028</td></tr>
 <tr><th align="left" colspan="4">8-bit weights, 2 cards</th></tr>
 <tr><td>Qwen4-35B-A3B</td><td align="right">282</td><td align="right"><b>844</b></td><td align="right">0.0179</td></tr>
 <tr><td>Qwen3.8-27B</td><td align="right">100</td><td align="right">448</td><td align="right">0.0044</td></tr>
@@ -31,7 +31,7 @@
 </table>
 
 KLD is the distance from the full-precision model. Lower is better, and our limit is 0.02. The 4-bit Qwen4 is above it.<br>
-\* Measured before a [correction](#limits) for several requests at the same time. We will measure these values again.
+\* The 16-stream speed and the KLD are from before a [correction](#limits) for several requests at the same time. We will measure them again.
 
 - **Eight cards:** four servers of two cards write 2,502 tokens per second (Qwen4-35B-A3B, 8-bit, 32 streams). They read four 16K prompts at the same time at 31,842 tokens per second. Each value is the total of the four servers.
 - **Reading a 16K prompt:** two cards read 9,085 tokens per second with the 4-bit Qwen4 and 8,375 with the 8-bit one.
