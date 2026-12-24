@@ -19,33 +19,36 @@
 ## Headline numbers
 
 <table>
-<tr><th align="left">Tokens per second</th><th>1 stream</th><th>16 streams</th><th>KLD</th><th>Reading a 16K prompt</th></tr>
-<tr><th align="left" colspan="5">4-bit weights, 2 cards</th></tr>
-<tr><td>Qwen4-35B-A3B</td><td align="right">354</td><td align="right"><b>1,085</b></td><td align="right">0.0370</td><td align="right"><b>9,085</b></td></tr>
-<tr><td>NemoChonk-Nano-95B</td><td align="right">162</td><td align="right">623&nbsp;*</td><td align="right">0.0028&nbsp;*</td><td align="right">5,187</td></tr>
-<tr><th align="left" colspan="5">8-bit weights, 2 cards</th></tr>
-<tr><td>Qwen4-35B-A3B</td><td align="right">282</td><td align="right"><b>844</b></td><td align="right">0.0179</td><td align="right"><b>8,375</b></td></tr>
-<tr><td>Qwen3.8-27B</td><td align="right">100</td><td align="right">448</td><td align="right">0.0044</td><td align="right">2,190</td></tr>
-<tr><td>Muse-Glimmer-1.5-30B</td><td align="right">56</td><td align="right">394</td><td align="right">0.0008</td><td align="right">2,234</td></tr>
+<tr><th align="left" rowspan="2">Tokens per second</th><th colspan="2">Streams</th><th rowspan="2">KLD</th></tr>
+<tr><th align="right">1</th><th align="right">16</th></tr>
+<tr><th align="left" colspan="4">4-bit weights, 2 cards</th></tr>
+<tr><td>Qwen4-35B-A3B</td><td align="right">354</td><td align="right"><b>1,085</b></td><td align="right">0.0370</td></tr>
+<tr><td>NemoChonk-Nano-95B</td><td align="right">162</td><td align="right">623*</td><td align="right">0.0028*</td></tr>
+<tr><th align="left" colspan="4">8-bit weights, 2 cards</th></tr>
+<tr><td>Qwen4-35B-A3B</td><td align="right">282</td><td align="right"><b>844</b></td><td align="right">0.0179</td></tr>
+<tr><td>Qwen3.8-27B</td><td align="right">100</td><td align="right">448</td><td align="right">0.0044</td></tr>
+<tr><td>Muse-Glimmer-1.5-30B</td><td align="right">56</td><td align="right">394</td><td align="right">0.0008</td></tr>
 </table>
 
 KLD is the distance from the full-precision model. Lower is better, and our limit is 0.02. The 4-bit Qwen4 is above it.<br>
 \* Measured before a [correction](#limits) for several requests at the same time. We will measure these values again.
 
+- **Eight cards:** four servers of two cards write 2,502 tokens per second (Qwen4-35B-A3B, 8-bit, 32 streams). They read four 16K prompts at the same time at 31,842 tokens per second. Each value is the total of the four servers.
+- **Reading a 16K prompt:** two cards read 9,085 tokens per second with the 4-bit Qwen4 and 8,375 with the 8-bit one.
 - **Long context:** two cards read a prompt of 400K tokens in 55.7 seconds, then write 240 tokens per second (Qwen4-35B-A3B, 8-bit).
 - **Speed per watt:** 3.6 tokens per second for each watt of the cards' power limit (Qwen4-35B-A3B, 4-bit, 16 streams: 1,085 ÷ 300 W).
 - **Against the original engine:** Blueshift reads a 16K prompt 21% faster than [Xenithium](https://github.com/Niluthon/Xenithium) by Niluthon, on which it is built (8,375 against 6,940). It writes 8% faster with 1 stream (282 against 262) and 5% faster with 16 (844 against 803). Both had the same 8-bit Qwen4 weights, cards, power limit and test, on the same day.
 
 **Training**
 
-| All weights, BF16 | Cards | Tokens in each step | Tokens per second |
-| :--- | ---: | ---: | ---: |
-| Qwen3.8-27B | 8 | 128K | **1,390** |
-| Qwen3.8-27B | 8 | 64K | 1,150 |
+| Qwen3.8-27B, all weights, BF16, 8 cards | Tokens per second |
+| :--- | ---: |
+| 128K tokens in each step | **1,390** |
+| 64K tokens in each step | 1,150 |
 
 This is a speed test of training steps with random tokens, not a finished training run. The training code is not in this repository.
 
-**Conditions:** Arc Pro B70 cards with a limit of 150 W each. Inference: short prompts, temperature 0, a drafter, December 23, 2026. The 4-bit Qwen4 values come from a build before the last merge with Xenithium. [All results](#results) · [How we measured](#how-we-measured)
+**Conditions:** Arc Pro B70 cards with a limit of 150 W each. Inference: short prompts, temperature 0, a drafter, December 23, 2026. The 4-bit Qwen4 and the eight-card values come from builds before the last merge with Xenithium. [All results](#results) · [How we measured](#how-we-measured)
 
 ## Results
 
