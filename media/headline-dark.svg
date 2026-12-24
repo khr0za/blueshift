@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 572" width="720" height="572" role="img" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<title>Qwen4-35B-A3B on two Arc Pro B70 cards, tokens per second, 150 W limit per card</title>
+<rect x="1" y="1" width="718" height="570" rx="14" fill="#0d1117" stroke="#3d444d" stroke-width="2"/>
+<text x="28" y="50" font-size="31" font-weight="700" fill="#f0f6fc">Qwen4-35B-A3B on two Arc Pro B70 cards</text>
+<text x="28" y="84" font-size="24" font-weight="400" fill="#9198a1">tokens per second, 150 W limit per card</text>
+<rect x="28" y="105" width="22" height="22" rx="4" fill="#4d8dff"/>
+<text x="60" y="124" font-size="24" font-weight="400" fill="#f0f6fc"><tspan font-weight="700">4-bit</tspan>, KLD 0.0370</text>
+<rect x="328" y="105" width="22" height="22" rx="4" fill="#b266e6"/>
+<text x="360" y="124" font-size="24" font-weight="400" fill="#f0f6fc"><tspan font-weight="700">8-bit</tspan>, KLD 0.0179</text>
+<text x="28" y="170" font-size="24" font-weight="600" fill="#f0f6fc">16 streams together</text>
+<rect x="28" y="182" width="560" height="34" rx="4" fill="#4d8dff"/>
+<text x="600" y="209" font-size="30" font-weight="700" fill="#f0f6fc">1,085</text>
+<rect x="28" y="220" width="436" height="34" rx="4" fill="#b266e6"/>
+<text x="476" y="247" font-size="30" font-weight="700" fill="#f0f6fc">844</text>
+<text x="28" y="292" font-size="24" font-weight="600" fill="#f0f6fc">1 stream</text>
+<rect x="28" y="304" width="183" height="34" rx="4" fill="#4d8dff"/>
+<text x="223" y="331" font-size="30" font-weight="700" fill="#f0f6fc">354</text>
+<rect x="28" y="342" width="146" height="34" rx="4" fill="#b266e6"/>
+<text x="186" y="369" font-size="30" font-weight="700" fill="#f0f6fc">282</text>
+<path d="M28 402H692" stroke="#3d444d" stroke-width="2"/>
+<text x="28" y="454" font-size="42" font-weight="700" fill="#f0f6fc">55.7 s</text>
+<text x="28" y="488" font-size="24" font-weight="400" fill="#f0f6fc">to read 400K tokens</text>
+<text x="28" y="518" font-size="24" font-weight="400" fill="#9198a1">Qwen4 8-bit, 2 cards,</text>
+<text x="28" y="548" font-size="24" font-weight="400" fill="#9198a1">then 240 tok/s</text>
+<text x="368" y="454" font-size="42" font-weight="700" fill="#f0f6fc">1,390 tok/s</text>
+<text x="368" y="488" font-size="24" font-weight="400" fill="#f0f6fc">training Qwen3.8-27B</text>
+<text x="368" y="518" font-size="24" font-weight="400" fill="#9198a1">all weights, BF16, 8 cards</text>
+<text x="368" y="548" font-size="24" font-weight="400" fill="#9198a1">speed test, random tokens</text>
+</svg>
