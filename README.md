@@ -9,48 +9,10 @@
 
 <p>Blueshift is a Linux inference engine and OpenAI-compatible server that runs large language models on 1, 2, 4 or 8 Intel® Arc™ Pro B70 cards.</p>
 
-<picture>
-  <source media="(prefers-color-scheme: dark)" srcset="media/headline-dark.svg">
-  <img src="media/headline-light.svg" width="640" alt="Qwen4-35B-A3B on two Arc Pro B70 cards with a limit of 150 W each. 4-bit, KLD 0.0370: 1,085 tokens per second with 16 streams and 354 with 1 stream. 8-bit, KLD 0.0179: 844 with 16 streams and 282 with 1 stream. The 8-bit model reads 400K tokens in 55.7 seconds. Training of all weights of Qwen3.8-27B in BF16 on 8 cards: 1,390 tokens per second, a speed test with random tokens.">
-</picture>
 
 </div>
 
 ## Headline numbers
-
-<table>
-<tr><th align="left" rowspan="2">Tokens per second</th><th colspan="2">Streams</th><th rowspan="2">KLD</th></tr>
-<tr><th align="right">1</th><th align="right">16</th></tr>
-<tr><th align="left" colspan="4">4-bit weights, 2 cards</th></tr>
-<tr><td>Qwen4-35B-A3B</td><td align="right">354</td><td align="right"><b>1,085</b></td><td align="right">0.0370</td></tr>
-<tr><td>NemoChonk-Nano-95B&nbsp;*</td><td align="right">162</td><td align="right">623</td><td align="right">0.0028</td></tr>
-<tr><th align="left" colspan="4">8-bit weights, 2 cards</th></tr>
-<tr><td>Qwen4-35B-A3B</td><td align="right">282</td><td align="right"><b>844</b></td><td align="right">0.0179</td></tr>
-<tr><td>Qwen3.8-27B</td><td align="right">100</td><td align="right">448</td><td align="right">0.0044</td></tr>
-<tr><td>Muse-Glimmer-1.5-30B</td><td align="right">56</td><td align="right">394</td><td align="right">0.0008</td></tr>
-</table>
-
-KLD is the distance from the full-precision model. Lower is better, and our limit is 0.02. The 4-bit Qwen4 is above it.<br>
-\* The 16-stream speed and the KLD are from before a [correction](#limits) for several requests at the same time. We will measure them again.
-
-- **Eight cards:** four servers of two cards write 2,502 tokens per second (Qwen4-35B-A3B, 8-bit, 32 streams). They read four 16K prompts at the same time at 31,842 tokens per second. Each value is the total of the four servers.
-- **Reading a 16K prompt:** two cards read 9,085 tokens per second with the 4-bit Qwen4 and 8,375 with the 8-bit one.
-- **Long context:** two cards read a prompt of 400K tokens in 55.7 seconds, then write 240 tokens per second (Qwen4-35B-A3B, 8-bit).
-- **Speed per watt:** 3.6 tokens per second for each watt of the cards' power limit (Qwen4-35B-A3B, 4-bit, 16 streams: 1,085 ÷ 300 W).
-- **Against the original engine:** Blueshift reads a 16K prompt 21% faster than [Xenithium](https://github.com/Niluthon/Xenithium) by Niluthon, on which it is built (8,375 against 6,940). It writes 8% faster with 1 stream (282 against 262) and 5% faster with 16 (844 against 803). Both had the same 8-bit Qwen4 weights, cards, power limit and test, on the same day.
-
-**Training**
-
-| Qwen3.8-27B, all weights, BF16, 8 cards | Tokens per second |
-| :--- | ---: |
-| 128K tokens in each step | **1,390** |
-| 64K tokens in each step | 1,150 |
-
-This is a speed test of training steps with random tokens, not a finished training run. The training code is not in this repository.
-
-**Conditions:** Arc Pro B70 cards with a limit of 150 W each. Inference: short prompts, temperature 0, a drafter, December 23, 2026. The 4-bit Qwen4 and the eight-card values come from builds before the last merge with Xenithium. [All results](#results) · [How we measured](#how-we-measured)
-
-## Results
 
 Measured on Arc Pro B70 cards with a limit of 150 W for each card. The speeds are in tokens per second. A 16-stream value is the total of all 16 streams.
 
@@ -64,14 +26,16 @@ Measured on Arc Pro B70 cards with a limit of 150 W for each card. The speeds ar
 | **DeepSeek-V4.1-Flash**&nbsp;¹ | 8 | GGUF UD-IQ3_XXS (3-bit) | BF16 | 98 | 686 | 5,313 | 0.0200&nbsp;² |
 | **DeepSeek-V4.1-Flash**&nbsp;¹ | 8 | GGUF UD-Q4_K_XL (4-bit) | BF16 | – | 548 | – | 0.0047&nbsp;² |
 
-**KLD** is the distance from the full-precision model. Lower is better, and our limit is 0.02. Qwen4 with INT4 experts is above that limit, DeepSeek UD-IQ3_XXS is at it, and the other rows are below it.
+**Training**
 
-¹ Measured on December 22, 2026, with older builds and a [different test](#how-we-measured). We did not measure DeepSeek again with the present code, and we do not know yet if it runs on 8 cards ([limits](#limits)). Do not compare these rows with the other rows. "–" means that we have no value.<br>
-² Published by Unsloth, not measured in Blueshift. UD-IQ3_XXS is compared with BF16. UD-Q4_K_XL is compared with UD-Q8_K_XL, and Unsloth measured it with a lossless Engram table. The file has a Q8_0 table.<br>
-³ Measured before a [correction](#limits) for several requests at the same time. We will measure these values again.
+| Qwen3.8-27B, all weights, BF16, 8 cards | Tokens per second |
+| :--- | ---: |
+| 128K tokens in each step | **1,390** |
+| 64K tokens in each step | 1,150 |
 
-The table shows short tests at temperature 0. A normal chat is slower: with 1 stream, Qwen4-35B-A3B FP8 wrote about 235 tokens per second (mean of 3 chats).
+This is a speed test of training steps with random tokens, not a finished training run. The training code is not in this repository.
 
+**Conditions:** Arc Pro B70 cards with a limit of 150 W each. Inference: short prompts, temperature 0, a drafter, December 23, 2026. The 4-bit Qwen4 and the eight-card values come from builds before the last merge with Xenithium. [All results](#results) · [How we measured](#how-we-measured)
 <details>
 <summary><b>4 and 8 streams, 8 cards, and long prompts</b></summary>
 <br>
